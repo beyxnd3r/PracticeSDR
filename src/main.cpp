@@ -18,7 +18,7 @@ constexpr double RATE = 1'000'000.0;
 constexpr double FREQUENCY = 800e6;
 constexpr float PI = 3.14159265358979323846f;
 
-// Кадр BPSK: текст кодируется старшим битом вперёд.
+
 std::vector<int16_t> makeFrame(const std::string& text, size_t mtu) {
     std::vector<int16_t> out(mtu * 2, 0);
     if (mtu <= HEADER) return out;
@@ -31,6 +31,14 @@ std::vector<int16_t> makeFrame(const std::string& text, size_t mtu) {
         for (int j = 0; j < SAMPLES_PER_BIT; ++j)
             out[2 * (HEADER + k * SAMPLES_PER_BIT + j)] = level;
     }
+    return out;
+}
+
+std::vector<int16_t> makeCarrier(size_t mtu) {
+    std::vector<int16_t> out(mtu * 2, 0);
+    constexpr int16_t amplitude = 24000;
+    for (size_t i = 0; i < mtu; ++i)
+        out[2 * i] = amplitude;
     return out;
 }
 
@@ -141,13 +149,13 @@ std::vector<int16_t> simulateChannel(const std::vector<int16_t>& tx, size_t fram
     return rx;
 }
 
-std::vector<int16_t> capturePluto(const std::string& uri) {
+std::vector<int16_t> capturePluto(const std::string& uri, bool carrierMode) {
     SoapySDRKwargs config = {};
     SoapySDRKwargs_set(&config, "driver", "plutosdr");
     SoapySDRKwargs_set(&config, "uri", uri.c_str());
     SoapySDRKwargs_set(&config, "direct", "1");
     SoapySDRKwargs_set(&config, "timestamp_every", "1920");
-    SoapySDRKwargs_set(&config, "loopback", "0");
+    SoapySDRKwargs_set(&config, "loopback", carrierMode ? "1" : "0");
     SoapySDRDevice* device = SoapySDRDevice_make(&config);
     SoapySDRKwargs_clear(&config);
     if (!device) {
@@ -157,7 +165,8 @@ std::vector<int16_t> capturePluto(const std::string& uri) {
     for (int direction : {SOAPY_SDR_RX, SOAPY_SDR_TX}) {
         SoapySDRDevice_setSampleRate(device, direction, 0, RATE);
         SoapySDRDevice_setFrequency(device, direction, 0, FREQUENCY, nullptr);
-        SoapySDRDevice_setGain(device, direction, 0, direction == SOAPY_SDR_RX ? 10.0 : -40.0);
+        const double gain = direction == SOAPY_SDR_RX ? 10.0 : (carrierMode ? -10.0 : -40.0);
+        SoapySDRDevice_setGain(device, direction, 0, gain);
     }
     size_t channels[] = {0};
     auto* rx = SoapySDRDevice_setupStream(device, SOAPY_SDR_RX, SOAPY_SDR_CS16, channels, 1, nullptr);
@@ -174,9 +183,11 @@ std::vector<int16_t> capturePluto(const std::string& uri) {
     const size_t rxMtu = SoapySDRDevice_getStreamMTU(device, rx);
     const size_t txMtu = SoapySDRDevice_getStreamMTU(device, tx);
     std::vector<int16_t> buffer(2 * rxMtu);
-    auto frame = makeFrame("PracticeSDR!", txMtu);
+    auto frame = carrierMode ? makeCarrier(txMtu) : makeFrame("PracticeSDR!", txMtu);
     std::vector<int16_t> recorded;
     recorded.reserve(300 * 2 * rxMtu);
+    const int firstTxRound = carrierMode ? 50 : 20;
+    const int txInterval = carrierMode ? 20 : 10;
     for (int round = 0; round < 300; ++round) {
         void* input[] = {buffer.data()};
         int flags = 0;
@@ -184,9 +195,9 @@ std::vector<int16_t> capturePluto(const std::string& uri) {
         const int received = SoapySDRDevice_readStream(device, rx, input, rxMtu, &flags, &timestamp, 200000);
         if (received <= 0) continue;
         recorded.insert(recorded.end(), buffer.begin(), buffer.begin() + 2 * received);
-        if (round >= 20 && round % 10 == 0 && (flags & SOAPY_SDR_HAS_TIME)) {
+        if (round >= firstTxRound && round % txInterval == 0 && (flags & SOAPY_SDR_HAS_TIME)) {
             const long long sendAt = timestamp + 4'000'000LL;
-            putTimestamp(frame, sendAt);
+            if (!carrierMode) putTimestamp(frame, sendAt);
             const void* output[] = {frame.data()};
             int txFlags = SOAPY_SDR_HAS_TIME;
             const int written = SoapySDRDevice_writeStream(device, tx, output, txMtu,
@@ -205,22 +216,32 @@ std::vector<int16_t> capturePluto(const std::string& uri) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "offline";
     std::vector<int16_t> iq;
+    std::string outputPath = "rxdata.pcm";
     if (mode == "offline") {
         iq = simulateChannel(makeFrame("PracticeSDR!", 1920), 300);
         std::cout << "Программная симуляция, PlutoSDR не используется\n";
     } else if (mode == "pluto") {
-        iq = capturePluto(argc > 2 ? argv[2] : "usb:");
+        iq = capturePluto(argc > 2 ? argv[2] : "usb:", false);
+    } else if (mode == "carrier") {
+        iq = capturePluto(argc > 2 ? argv[2] : "usb:", true);
+        outputPath = "carrier_rxdata.pcm";
     } else {
-        std::cerr << "Использование: " << argv[0] << " offline | pluto [uri]\n";
+        std::cerr << "Использование: " << argv[0]
+                  << " offline | pluto [uri] | carrier [uri]\n";
         return 1;
     }
     if (iq.empty()) return 1;
-    savePcm(iq, "rxdata.pcm");
-    const TimingState sync = recoverTiming(averageSymbols(iq));
-    std::cout << "Отсчётов: " << iq.size() / 2
-              << ", символов: " << sync.decisions.size()
-              << ", фаза: " << sync.phase
-              << ", средняя ошибка: " << sync.averageError
-              << ", активных решений: " << sync.tracked << '\n';
+    savePcm(iq, outputPath.c_str());
+    std::cout << "Отсчётов: " << iq.size() / 2 << ", файл: " << outputPath;
+    if (mode != "carrier") {
+        const TimingState sync = recoverTiming(averageSymbols(iq));
+        std::cout << ", символов: " << sync.decisions.size()
+                  << ", фаза: " << sync.phase
+                  << ", средняя ошибка: " << sync.averageError
+                  << ", активных решений: " << sync.tracked;
+    } else {
+        std::cout << ", режим: тестовая несущая";
+    }
+    std::cout << '\n';
     return 0;
 }

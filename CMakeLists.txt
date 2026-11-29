@@ -1,14 +1,16 @@
-cmake_minimum_required(VERSION 3.16)
-project(PlutoSDR CXX)
+cmake_minimum_required(VERSION 3.10)
+project(sdr_test CXX)
 
-set(CMAKE_BUILD_TYPE Debug)
 
-find_package(SoapySDR REQUIRED)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(MAIN_SOURCE_FILES
-    src/main.cpp
-)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SOAPYSDR REQUIRED SoapySDR)
 
-add_executable(main ${MAIN_SOURCE_FILES})
 
-target_link_libraries(main ${SoapySDR_LIBRARIES})
+add_executable(sdr_test src/main.cpp)
+
+target_include_directories(sdr_test PRIVATE ${SOAPYSDR_INCLUDE_DIRS})
+target_link_libraries(sdr_test PRIVATE ${SOAPYSDR_LIBRARIES} m)
+target_compile_options(sdr_test PRIVATE ${SOAPYSDR_CFLAGS_OTHER})
