@@ -68,6 +68,8 @@ IQ sampleAt(const std::vector<IQ>& data, float index) {
     if (a + 1 >= data.size()) return data.back();
     const float fraction = index - static_cast<float>(a);
     return data[a] * (1.0f - fraction) + data[a + 1] * fraction;
+}
+
 // Кусочно-параболический интерполятор Фарроу (4 точки, alpha = 0.5) для дробного строба.
 IQ interpolateFarrow(const std::vector<IQ>& data, float index) {
     const int n = static_cast<int>(std::floor(index));
@@ -109,16 +111,9 @@ TimingState recoverTiming(const std::vector<IQ>& samples) {
 
     float maximum = 0;
     for (const IQ& z : samples) maximum = std::max(maximum, std::abs(z));
-    const float gate = std::max(15.0f, maximum * 0.20f);
     if (maximum < 15.0f) return result;
     const float powerGate = (maximum * 0.25f) * (maximum * 0.25f);
     float phase = static_cast<float>(offset + SAMPLES_PER_BIT);
-    float correction = 0;
-    double accumulated = 0;
-    while (phase + 2 < samples.size()) {
-        const IQ now = sampleAt(samples, phase);
-        const IQ before = sampleAt(samples, phase - SAMPLES_PER_BIT);
-        const IQ halfway = sampleAt(samples, phase - SAMPLES_PER_BIT / 2.0f);
     float integrator = 0.0f;
     constexpr float Kp = 0.40f;
     constexpr float Ki = 0.02f;
@@ -129,13 +124,6 @@ TimingState recoverTiming(const std::vector<IQ>& samples) {
         const IQ before = interpolateFarrow(samples, phase - static_cast<float>(SAMPLES_PER_BIT));
         result.decisions.push_back(now);
 
-        float step = 0;
-        if (std::abs(now) > gate && std::abs(before) > gate) {
-            const float scale = 0.5f * (std::norm(now) + std::norm(before)) + 1e-5f;
-            const float error = std::clamp(std::real((now - before) * std::conj(halfway)) / scale,
-                                           -1.0f, 1.0f);
-            correction = std::clamp(correction + 0.015f * error, -0.35f, 0.35f);
-            step = 0.25f * error + correction;
         float delta = 0.0f;
         const float avgPower = 0.5f * (std::norm(now) + std::norm(before));
         if (avgPower > powerGate) {
@@ -146,11 +134,8 @@ TimingState recoverTiming(const std::vector<IQ>& samples) {
             accumulated += std::abs(error);
             ++result.tracked;
         }
-        phase += std::clamp(SAMPLES_PER_BIT - step, 9.0f, 11.0f);
         phase += std::clamp(static_cast<float>(SAMPLES_PER_BIT) - delta, 8.5f, 11.5f);
     }
-    result.phase = std::fmod(phase, static_cast<float>(SAMPLES_PER_BIT));
-    result.averageError = result.tracked ? accumulated / result.tracked : 0;
     float rem = std::fmod(phase, static_cast<float>(SAMPLES_PER_BIT));
     if (rem < 0.0f) rem += static_cast<float>(SAMPLES_PER_BIT);
     result.phase = rem;

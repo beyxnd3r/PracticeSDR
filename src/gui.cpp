@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -26,6 +27,7 @@
 namespace {
 
 using IQ = std::complex<float>;
+using SteadyClock = std::chrono::steady_clock;
 
 constexpr int SAMPLES_PER_BIT = 10;
 constexpr int HEADER_SAMPLES = 6;
@@ -35,45 +37,75 @@ constexpr int WF_COLS = 250;
 constexpr double SAMPLE_RATE = 1'000'000.0;
 constexpr float BASE_STEP_AT_2X = 15.0f;
 constexpr float PI_F = 3.14159265358979323846f;
+constexpr int64_t HW_DEBOUNCE_MS = 300;
+constexpr int RX_FLUSH_BUFFERS = 8;
 
-// -----------------------------------------------------------------------------
+int64_t nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               SteadyClock::now().time_since_epoch())
+        .count();
+}
+
+
 // Лог событий
-// -----------------------------------------------------------------------------
+
 std::mutex g_logMutex;
 std::deque<std::string> g_eventLog;
 
 void pushLog(const std::string& msg) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     g_eventLog.push_back(msg);
-    if (g_eventLog.size() > 120) {
+    if (g_eventLog.size() > 150) {
         g_eventLog.pop_front();
     }
 }
 
-// -----------------------------------------------------------------------------
-// Состояние управления SDR и буфер живого приёма
-// -----------------------------------------------------------------------------
+
+// Состояние управления SDR, антидребезг железа и счётчики отладки
+
 struct RadioState {
     std::atomic<bool> running{false};
     std::atomic<bool> txEnabled{true};
     std::atomic<bool> txPulseShaping{true};
     std::atomic<bool> txRebuildNeeded{false};
-    std::atomic<int> radioMode{2}; // 0 = RX, 1 = TX, 2 = Duplex (TX + RX)
+    std::atomic<bool> loopback{false};
+    std::atomic<int> radioMode{2};   // 0 = RX, 1 = TX, 2 = Duplex
+    std::atomic<int> modulation{0};  // 0 = BPSK, 1 = QPSK
+    std::atomic<int> txAmplitude{1500}; // Программная амплитуда TX (100..2047)
 
     std::atomic<float> rxGain{25.0f};
     std::atomic<float> txGain{-15.0f};
-    std::atomic<bool> gainDirty{false};
+    std::atomic<bool> gainPending{false};
+    std::atomic<int64_t> gainChangedAtMs{0};
 
     std::atomic<double> rxFreqHz{800e6};
     std::atomic<double> txFreqHz{800e6};
-    std::atomic<bool> freqDirty{false};
+    std::atomic<bool> freqPending{false};
+    std::atomic<int64_t> freqChangedAtMs{0};
 
     std::atomic<bool> connected{false};
     std::atomic<bool> shutdown{false};
 
+    // Счётчики отладки потока
+    std::atomic<uint64_t> rxOkCount{0};
+    std::atomic<uint64_t> rxErrCount{0};
+    std::atomic<uint64_t> txOkCount{0};
+    std::atomic<uint64_t> txFailCount{0};
+    std::atomic<uint64_t> hwApplyCount{0};
+    std::atomic<uint64_t> rxFlushCount{0};
+
     std::mutex cfgMutex;
     char uri[128] = "usb:";
     char txText[128] = "PracticeSDR!";
+
+    void resetStats() {
+        rxOkCount.store(0);
+        rxErrCount.store(0);
+        txOkCount.store(0);
+        txFailCount.store(0);
+        hwApplyCount.store(0);
+        rxFlushCount.store(0);
+    }
 };
 
 RadioState g_radio;
@@ -82,36 +114,56 @@ std::vector<float> g_liveI(VIEW_SAMPLES, 0.0f);
 std::vector<float> g_liveQ(VIEW_SAMPLES, 0.0f);
 std::atomic<bool> g_hasLiveFrame{false};
 
-// -----------------------------------------------------------------------------
-// Формирование BPSK-кадра и офлайн-симуляция канала
-// -----------------------------------------------------------------------------
-std::vector<int16_t> buildBpskFrame(const std::string& text, size_t mtu, bool usePulseShaping) {
+
+// Формирование BPSK/QPSK кадра (чисто программно, без пауз USB) и симуляция
+
+std::vector<int16_t> buildModFrame(const std::string& text, size_t mtu,
+                                   bool usePulseShaping, int modulation, int amplitude) {
     std::vector<int16_t> out(mtu * 2, 0);
     if (mtu <= HEADER_SAMPLES) return out;
 
     out[0] = out[1] = out[10] = out[11] = -1;
-    const size_t maxBits = (mtu / 2 - HEADER_SAMPLES) / SAMPLES_PER_BIT;
-    const size_t bitCount = std::min(text.size() * 8, maxBits);
+    const int16_t amp = static_cast<int16_t>(std::clamp(amplitude, 100, 2047));
+    const int16_t scaled = static_cast<int16_t>(amp << 4);
+    const int16_t qpskScaled = static_cast<int16_t>(std::round(amp * 0.70710678f)) << 4;
+
+    const size_t totalBits = text.size() * 8;
+    const size_t bitsPerSym = (modulation == 1) ? 2 : 1;
+    const size_t maxSyms = (mtu / 2 - HEADER_SAMPLES) / SAMPLES_PER_BIT;
+    const size_t symCount = std::min(totalBits / bitsPerSym, maxSyms);
+
+    auto getBit = [&](size_t bitIdx) -> int {
+        const unsigned char byte = static_cast<unsigned char>(text[bitIdx / 8]);
+        return (byte >> (7 - (bitIdx % 8))) & 1;
+    };
 
     size_t sampleIdx = HEADER_SAMPLES;
-    for (size_t b = 0; b < bitCount; ++b) {
-        const unsigned char byte = static_cast<unsigned char>(text[b / 8]);
-        const bool one = ((byte >> (7 - (b % 8))) & 1) != 0;
-        const int16_t amp = one ? -1500 : 1500;
-        const int16_t scaled = static_cast<int16_t>(amp << 4);
+    for (size_t sIdx = 0; sIdx < symCount; ++sIdx) {
+        int16_t iVal = 0;
+        int16_t qVal = 0;
+        if (modulation == 0) {
+            const int b = getBit(sIdx);
+            iVal = b ? static_cast<int16_t>(-scaled) : scaled;
+            qVal = 0;
+        } else {
+            const int b0 = getBit(2 * sIdx);
+            const int b1 = getBit(2 * sIdx + 1);
+            iVal = b0 ? static_cast<int16_t>(-qpskScaled) : qpskScaled;
+            qVal = b1 ? static_cast<int16_t>(-qpskScaled) : qpskScaled;
+        }
 
         if (usePulseShaping) {
-            for (int s = 0; s < SAMPLES_PER_BIT && sampleIdx < mtu / 2; ++s, ++sampleIdx) {
-                out[2 * sampleIdx] = scaled;
-                out[2 * sampleIdx + 1] = 0;
+            for (int k = 0; k < SAMPLES_PER_BIT && sampleIdx < mtu / 2; ++k, ++sampleIdx) {
+                out[2 * sampleIdx] = iVal;
+                out[2 * sampleIdx + 1] = qVal;
             }
         } else {
             if (sampleIdx < mtu / 2) {
-                out[2 * sampleIdx] = scaled;
-                out[2 * sampleIdx + 1] = 0;
+                out[2 * sampleIdx] = iVal;
+                out[2 * sampleIdx + 1] = qVal;
                 ++sampleIdx;
             }
-            for (int s = 1; s < SAMPLES_PER_BIT && sampleIdx < mtu / 2; ++s, ++sampleIdx) {
+            for (int k = 1; k < SAMPLES_PER_BIT && sampleIdx < mtu / 2; ++k, ++sampleIdx) {
                 out[2 * sampleIdx] = 0;
                 out[2 * sampleIdx + 1] = 0;
             }
@@ -127,28 +179,29 @@ void writeTimestampHeader(std::vector<int16_t>& frame, long long ns) {
 }
 
 void generateOfflineStream(const std::string& text, bool usePulseShaping,
+                           int modulation, int amplitude,
                            std::vector<float>& outI, std::vector<float>& outQ) {
     constexpr size_t mtu = 1920;
-    constexpr size_t totalFrames = 120;
-    auto tx = buildBpskFrame(text, mtu, usePulseShaping);
+    constexpr size_t totalFrames = 140;
+    auto tx = buildModFrame(text, mtu, usePulseShaping, modulation, amplitude);
 
     const size_t totalSamples = totalFrames * mtu;
     outI.assign(totalSamples, 0.0f);
     outQ.assign(totalSamples, 0.0f);
 
-    std::mt19937 rng(11);
-    std::normal_distribution<float> awgn(0.0f, 14.0f);
-    constexpr float cfoHz = 320.0f;
+    std::mt19937 rng(12);
+    std::normal_distribution<float> awgn(0.0f, 12.0f);
+    constexpr float cfoHz = 480.0f;
 
     for (size_t f = 0; f < totalFrames; ++f) {
-        const bool burstActive = (f % 4 == 1);
+        const bool burstActive = (f % 2 == 1);
         for (size_t i = 0; i < mtu; ++i) {
             const size_t idx = f * mtu + i;
             IQ sample(0.0f, 0.0f);
             if (burstActive) {
                 const float phase = 2.0f * PI_F * cfoHz * static_cast<float>(idx / SAMPLE_RATE);
                 const IQ src(static_cast<float>(tx[2 * i]), static_cast<float>(tx[2 * i + 1]));
-                sample = src * std::polar(0.065f, phase);
+                sample = src * std::polar(0.068f, phase);
             }
             sample += IQ(awgn(rng), awgn(rng));
             outI[idx] = std::clamp(sample.real(), -2047.0f, 2047.0f);
@@ -157,13 +210,29 @@ void generateOfflineStream(const std::string& text, bool usePulseShaping,
     }
 }
 
-// -----------------------------------------------------------------------------
-// Фоновый поток работы с ADALM-Pluto (SoapySDR)
-// -----------------------------------------------------------------------------
+
+// Фоновый поток работы с ADALM-Pluto (антидребезг 300 мс + сброс 8 буферов RX)
+
 std::string normalizeUri(const std::string& raw) {
     if (raw.empty()) return "usb:";
     if (raw.find("usb:") == 0 || raw.find("ip:") == 0) return raw;
     return "ip:" + raw;
+}
+
+void flushRxBuffers(SoapySDRDevice* dev, SoapySDRStream* rxStream,
+                    std::vector<int16_t>& rxBuf, size_t rxMtu,
+                    long long& lastTime, int count) {
+    if (!rxStream) return;
+    for (int i = 0; i < count; ++i) {
+        void* buffs[] = {rxBuf.data()};
+        int flags = 0;
+        long long ts = 0;
+        const int got = SoapySDRDevice_readStream(dev, rxStream, buffs, rxMtu, &flags, &ts, 50000);
+        if (got > 0 && (flags & SOAPY_SDR_HAS_TIME)) {
+            lastTime = ts;
+        }
+    }
+    g_radio.rxFlushCount.fetch_add(1);
 }
 
 void sdrWorkerLoop() {
@@ -182,6 +251,10 @@ void sdrWorkerLoop() {
         }
 
         const int mode = g_radio.radioMode.load();
+        const bool showRx = (mode == 0 || mode == 2);
+        const bool doTx = (mode == 1 || mode == 2);
+        const bool needRxStream = showRx || doTx;
+
         pushLog("Подключение к PlutoSDR (" + uri + ")...");
 
         SoapySDRKwargs args = {};
@@ -189,7 +262,7 @@ void sdrWorkerLoop() {
         SoapySDRKwargs_set(&args, "uri", uri.c_str());
         SoapySDRKwargs_set(&args, "direct", "1");
         SoapySDRKwargs_set(&args, "timestamp_every", "1920");
-        SoapySDRKwargs_set(&args, "loopback", mode == 2 ? "1" : "0");
+        SoapySDRKwargs_set(&args, "loopback", g_radio.loopback.load() ? "1" : "0");
 
         SoapySDRDevice* dev = SoapySDRDevice_make(&args);
         SoapySDRKwargs_clear(&args);
@@ -201,31 +274,29 @@ void sdrWorkerLoop() {
         }
 
         g_radio.connected.store(true);
-        pushLog("PlutoSDR подключён успешно.");
+        g_radio.resetStats();
+        pushLog("PlutoSDR подключён. Сброс начальных буферов RX...");
 
-        const bool useRx = (mode == 0 || mode == 2);
-        const bool useTx = (mode == 1 || mode == 2);
-
-        if (useRx) {
+        if (needRxStream) {
             SoapySDRDevice_setSampleRate(dev, SOAPY_SDR_RX, 0, SAMPLE_RATE);
             SoapySDRDevice_setFrequency(dev, SOAPY_SDR_RX, 0, g_radio.rxFreqHz.load(), nullptr);
             SoapySDRDevice_setGain(dev, SOAPY_SDR_RX, 0, g_radio.rxGain.load());
         }
-        if (useTx) {
+        if (doTx) {
             SoapySDRDevice_setSampleRate(dev, SOAPY_SDR_TX, 0, SAMPLE_RATE);
             SoapySDRDevice_setFrequency(dev, SOAPY_SDR_TX, 0, g_radio.txFreqHz.load(), nullptr);
             SoapySDRDevice_setGain(dev, SOAPY_SDR_TX, 0, g_radio.txGain.load());
         }
 
         size_t ch = 0;
-        SoapySDRStream* rxStream = useRx
+        SoapySDRStream* rxStream = needRxStream
             ? SoapySDRDevice_setupStream(dev, SOAPY_SDR_RX, SOAPY_SDR_CS16, &ch, 1, nullptr)
             : nullptr;
-        SoapySDRStream* txStream = useTx
+        SoapySDRStream* txStream = doTx
             ? SoapySDRDevice_setupStream(dev, SOAPY_SDR_TX, SOAPY_SDR_CS16, &ch, 1, nullptr)
             : nullptr;
 
-        if ((useRx && !rxStream) || (useTx && !txStream)) {
+        if ((needRxStream && !rxStream) || (doTx && !txStream)) {
             pushLog("Ошибка инициализации потоков RX/TX.");
             if (rxStream) SoapySDRDevice_closeStream(dev, rxStream);
             if (txStream) SoapySDRDevice_closeStream(dev, txStream);
@@ -242,67 +313,106 @@ void sdrWorkerLoop() {
         const size_t txMtu = txStream ? SoapySDRDevice_getStreamMTU(dev, txStream) : 1920;
 
         std::vector<int16_t> rxBuf(2 * rxMtu, 0);
-        std::vector<int16_t> txFrame = buildBpskFrame(txText, txMtu, g_radio.txPulseShaping.load());
+        std::vector<int16_t> txFrame = buildModFrame(
+            txText, txMtu, g_radio.txPulseShaping.load(),
+            g_radio.modulation.load(), g_radio.txAmplitude.load());
 
         std::vector<float> ringI(VIEW_SAMPLES, 0.0f);
         std::vector<float> ringQ(VIEW_SAMPLES, 0.0f);
+        long long lastTime = 0;
+
+        // Очистка старых RX-буферов перед стартом для свежих меток времени
+        flushRxBuffers(dev, rxStream, rxBuf, rxMtu, lastTime, RX_FLUSH_BUFFERS);
+
+        int64_t lastHwPollMs = nowMs();
         int iter = 0;
 
         while (g_radio.running.load() && !g_radio.shutdown.load()) {
-            if (g_radio.gainDirty.exchange(false)) {
-                if (useRx) SoapySDRDevice_setGain(dev, SOAPY_SDR_RX, 0, g_radio.rxGain.load());
-                if (useTx) SoapySDRDevice_setGain(dev, SOAPY_SDR_TX, 0, g_radio.txGain.load());
+            const int64_t tNow = nowMs();
+
+            // Проверка отложенных вызовов железа раз в 100 мс с антидребезгом 300 мс
+            if (tNow - lastHwPollMs >= 100) {
+                lastHwPollMs = tNow;
+                bool hwTouched = false;
+
+                if (g_radio.gainPending.load() &&
+                    (tNow - g_radio.gainChangedAtMs.load() >= HW_DEBOUNCE_MS)) {
+                    g_radio.gainPending.store(false);
+                    if (needRxStream) SoapySDRDevice_setGain(dev, SOAPY_SDR_RX, 0, g_radio.rxGain.load());
+                    if (doTx) SoapySDRDevice_setGain(dev, SOAPY_SDR_TX, 0, g_radio.txGain.load());
+                    g_radio.hwApplyCount.fetch_add(1);
+                    hwTouched = true;
+                    pushLog("Усиление применено (RX=" + std::to_string(static_cast<int>(g_radio.rxGain.load())) +
+                            " дБ, TX=" + std::to_string(static_cast<int>(g_radio.txGain.load())) + " дБ)");
+                }
+
+                if (g_radio.freqPending.load() &&
+                    (tNow - g_radio.freqChangedAtMs.load() >= HW_DEBOUNCE_MS)) {
+                    g_radio.freqPending.store(false);
+                    if (needRxStream) SoapySDRDevice_setFrequency(dev, SOAPY_SDR_RX, 0, g_radio.rxFreqHz.load(), nullptr);
+                    if (doTx) SoapySDRDevice_setFrequency(dev, SOAPY_SDR_TX, 0, g_radio.txFreqHz.load(), nullptr);
+                    g_radio.hwApplyCount.fetch_add(1);
+                    hwTouched = true;
+                    pushLog("Частота обновлена (RX=" + std::to_string(g_radio.rxFreqHz.load() / 1e6) + " МГц)");
+                }
+
+                // После синхронного вызова к AD9361 перечитываем 8 буферов RX, чтобы метки времени не отставали
+                if (hwTouched) {
+                    flushRxBuffers(dev, rxStream, rxBuf, rxMtu, lastTime, RX_FLUSH_BUFFERS);
+                }
             }
-            if (g_radio.freqDirty.exchange(false)) {
-                if (useRx) SoapySDRDevice_setFrequency(dev, SOAPY_SDR_RX, 0, g_radio.rxFreqHz.load(), nullptr);
-                if (useTx) SoapySDRDevice_setFrequency(dev, SOAPY_SDR_TX, 0, g_radio.txFreqHz.load(), nullptr);
-            }
+
+            // Программная пересборка TX-буфера (текст, амплитуда, модуляция, свёртка) — без блокировки железа
             if (g_radio.txRebuildNeeded.exchange(false)) {
                 std::lock_guard<std::mutex> lock(g_radio.cfgMutex);
-                txFrame = buildBpskFrame(g_radio.txText, txMtu, g_radio.txPulseShaping.load());
+                txFrame = buildModFrame(
+                    g_radio.txText, txMtu, g_radio.txPulseShaping.load(),
+                    g_radio.modulation.load(), g_radio.txAmplitude.load());
             }
 
             long long rxTime = 0;
             int rxFlags = 0;
-            int got = 0;
 
             if (rxStream) {
                 void* buffs[] = {rxBuf.data()};
-                got = SoapySDRDevice_readStream(dev, rxStream, buffs, rxMtu, &rxFlags, &rxTime, 100000);
+                const int got = SoapySDRDevice_readStream(dev, rxStream, buffs, rxMtu, &rxFlags, &rxTime, 100000);
                 if (got > 0) {
-                    const int shift = std::min(got, VIEW_SAMPLES);
-                    std::memmove(ringI.data(), ringI.data() + shift, (VIEW_SAMPLES - shift) * sizeof(float));
-                    std::memmove(ringQ.data(), ringQ.data() + shift, (VIEW_SAMPLES - shift) * sizeof(float));
-                    for (int i = 0; i < shift; ++i) {
-                        ringI[VIEW_SAMPLES - shift + i] = static_cast<float>(rxBuf[2 * i]);
-                        ringQ[VIEW_SAMPLES - shift + i] = static_cast<float>(rxBuf[2 * i + 1]);
+                    g_radio.rxOkCount.fetch_add(1);
+                    if (rxFlags & SOAPY_SDR_HAS_TIME) {
+                        lastTime = rxTime;
                     }
-                    {
+                    if (showRx) {
+                        const int shift = std::min(got, VIEW_SAMPLES);
+                        std::memmove(ringI.data(), ringI.data() + shift, (VIEW_SAMPLES - shift) * sizeof(float));
+                        std::memmove(ringQ.data(), ringQ.data() + shift, (VIEW_SAMPLES - shift) * sizeof(float));
+                        for (int i = 0; i < shift; ++i) {
+                            ringI[VIEW_SAMPLES - shift + i] = static_cast<float>(rxBuf[2 * i]);
+                            ringQ[VIEW_SAMPLES - shift + i] = static_cast<float>(rxBuf[2 * i + 1]);
+                        }
                         std::lock_guard<std::mutex> lock(g_liveMutex);
                         g_liveI = ringI;
                         g_liveQ = ringQ;
                         g_hasLiveFrame.store(true);
                     }
+                } else {
+                    g_radio.rxErrCount.fetch_add(1);
                 }
             }
 
-            if (txStream && g_radio.txEnabled.load()) {
-                if (useRx) {
-                    if (iter % 10 == 0 && (rxFlags & SOAPY_SDR_HAS_TIME)) {
-                        const long long txTime = rxTime + 4'000'000LL;
-                        writeTimestampHeader(txFrame, txTime);
-                        const void* out[] = {txFrame.data()};
-                        int txFlags = SOAPY_SDR_HAS_TIME;
-                        SoapySDRDevice_writeStream(dev, txStream, out, txMtu, &txFlags, txTime, 100000);
-                    }
-                } else {
+            if (doTx && txStream && g_radio.txEnabled.load() && lastTime > 0) {
+                const int txPeriod = showRx ? 10 : 1;
+                if (iter % txPeriod == 0) {
+                    const long long txTime = lastTime + 4'000'000LL;
+                    writeTimestampHeader(txFrame, txTime);
                     const void* out[] = {txFrame.data()};
-                    int txFlags = 0;
-                    SoapySDRDevice_writeStream(dev, txStream, out, txMtu, &txFlags, 0, 100000);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    int txFlags = SOAPY_SDR_HAS_TIME;
+                    const int sent = SoapySDRDevice_writeStream(dev, txStream, out, txMtu, &txFlags, txTime, 200000);
+                    if (sent > 0) {
+                        g_radio.txOkCount.fetch_add(1);
+                    } else {
+                        g_radio.txFailCount.fetch_add(1);
+                    }
                 }
-            } else if (!useRx) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
             ++iter;
         }
@@ -321,9 +431,9 @@ void sdrWorkerLoop() {
     }
 }
 
-// -----------------------------------------------------------------------------
-// ЦОС: Согласованный фильтр, интерполятор Фарроу и замкнутый контур Гарднера
-// -----------------------------------------------------------------------------
+
+// ЦОС: Согласованный фильтр, интерполятор Фарроу, Gardner CDR и оценка CFO
+
 void applyMatchedFilter(const std::vector<float>& inI, const std::vector<float>& inQ,
                         std::vector<float>& outI, std::vector<float>& outQ, int sps) {
     const size_t n = inI.size();
@@ -367,6 +477,8 @@ inline void interpolateFarrow(const std::vector<float>& xI, const std::vector<fl
 struct CdrTelemetry {
     float lockedPhase = 0.0f;
     float meanTedError = 0.0f;
+    float estimatedCfoHz = 0.0f;
+    float symbolStep = static_cast<float>(SAMPLES_PER_BIT);
     int activeSymbols = 0;
     bool locked = false;
 };
@@ -393,7 +505,12 @@ CdrTelemetry runGardnerCdr(const std::vector<float>& procI, const std::vector<fl
 
     float pos = static_cast<float>(sps) + phaseOffset;
     double errAcc = 0.0;
+    double stepAcc = 0.0;
     int errCnt = 0;
+
+    IQ cfoSum(0.0f, 0.0f);
+    IQ prevActive(0.0f, 0.0f);
+    bool hasPrevActive = false;
 
     while (pos < static_cast<float>(n - 3)) {
         float cI, cQ, mI, mQ, pI, pQ;
@@ -412,7 +529,18 @@ CdrTelemetry runGardnerCdr(const std::vector<float>& procI, const std::vector<fl
             integrator = std::clamp(integrator + Ki * errNorm, -0.5f, 0.5f);
             delta = Kp * errNorm + integrator;
             errAcc += std::abs(errNorm);
+            stepAcc += static_cast<double>(sps) - static_cast<double>(delta);
             ++errCnt;
+
+            // Оценка CFO по удвоенной фазе BPSK: z[k]^2 * conj(z[k-1]^2)
+            const IQ curZ(cI, cQ);
+            if (hasPrevActive) {
+                cfoSum += (curZ * curZ) * std::conj(prevActive * prevActive);
+            }
+            prevActive = curZ;
+            hasPrevActive = true;
+        } else {
+            hasPrevActive = false;
         }
         pos += static_cast<float>(sps) - delta;
     }
@@ -423,20 +551,26 @@ CdrTelemetry runGardnerCdr(const std::vector<float>& procI, const std::vector<fl
 
     tel.lockedPhase = rem;
     tel.meanTedError = errCnt > 0 ? static_cast<float>(errAcc / errCnt) : 0.0f;
+    tel.symbolStep = errCnt > 0 ? static_cast<float>(stepAcc / errCnt) : static_cast<float>(sps);
     tel.activeSymbols = errCnt;
     tel.locked = (errCnt > 15 && tel.meanTedError < 0.18f);
+    if (std::abs(cfoSum) > 1e-3f) {
+        const float symRate = static_cast<float>(SAMPLE_RATE / sps);
+        tel.estimatedCfoHz = (std::arg(cfoSum) / (4.0f * PI_F)) * symRate;
+    }
     return tel;
 }
 
-// -----------------------------------------------------------------------------
-// Водопад (Waterfall) и загрузка PCM
-// -----------------------------------------------------------------------------
-void computeWaterfallRow(const std::vector<float>& mag, float gamma, float* dstRow) {
+
+// Водопад и чтение PCM
+
+void computeWaterfallRow(const std::vector<float>& mag, float gamma, float scaleMax, float* dstRow) {
     const int n = static_cast<int>(mag.size());
     if (n <= 0) {
         std::fill(dstRow, dstRow + WF_COLS, 0.0f);
         return;
     }
+    const float safeMax = std::max(scaleMax, 1.0f);
     const float binSize = static_cast<float>(n) / static_cast<float>(WF_COLS);
     for (int c = 0; c < WF_COLS; ++c) {
         const int start = static_cast<int>(c * binSize);
@@ -445,19 +579,19 @@ void computeWaterfallRow(const std::vector<float>& mag, float gamma, float* dstR
         for (int k = start; k < end; ++k) {
             peak = std::max(peak, mag[k]);
         }
-        const float norm = std::clamp(peak / 2048.0f, 0.0f, 1.0f);
-        dstRow[c] = std::pow(norm, gamma);
+        const float norm = std::clamp(peak / safeMax, 0.0f, 1.0f);
+        dstRow[c] = std::pow(norm, gamma) * safeMax;
     }
 }
 
-void pushWaterfallRow(std::vector<float>& wfData, const std::vector<float>& mag, float gamma) {
+void pushWaterfallRow(std::vector<float>& wfData, const std::vector<float>& mag, float gamma, float scaleMax) {
     std::memmove(wfData.data() + WF_COLS, wfData.data(),
                  static_cast<size_t>(WF_ROWS - 1) * WF_COLS * sizeof(float));
-    computeWaterfallRow(mag, gamma, wfData.data());
+    computeWaterfallRow(mag, gamma, scaleMax, wfData.data());
 }
 
 void rebuildWaterfallHistory(const std::vector<float>& fullI, const std::vector<float>& fullQ,
-                             size_t currentOffset, float stepPerRow, float gamma,
+                             size_t currentOffset, float stepPerRow, float gamma, float scaleMax,
                              std::vector<float>& wfData) {
     wfData.assign(WF_ROWS * WF_COLS, 0.0f);
     if (fullI.size() < VIEW_SAMPLES) return;
@@ -472,7 +606,7 @@ void rebuildWaterfallHistory(const std::vector<float>& fullI, const std::vector<
         for (int i = 0; i < VIEW_SAMPLES; ++i) {
             tmpMag[i] = std::hypot(fullI[pos + i], fullQ[pos + i]);
         }
-        computeWaterfallRow(tmpMag, gamma, wfData.data() + row * WF_COLS);
+        computeWaterfallRow(tmpMag, gamma, scaleMax, wfData.data() + row * WF_COLS);
     }
 }
 
@@ -507,9 +641,7 @@ bool loadPcmFile(const std::string& path, std::vector<float>& outI, std::vector<
     return iqCount >= VIEW_SAMPLES;
 }
 
-// -----------------------------------------------------------------------------
-// Кастомные виджеты ImGui: двойной клик для точного ввода
-// -----------------------------------------------------------------------------
+
 bool sliderFloatDoubleClick(const char* label, float* value, float vMin, float vMax, const char* fmt) {
     static ImGuiID editingId = 0;
     const ImGuiID id = ImGui::GetID(label);
@@ -560,13 +692,10 @@ bool sliderIntDoubleClick(const char* label, int* value, int vMin, int vMax) {
     return changed;
 }
 
-// -----------------------------------------------------------------------------
-// Полярная сетка для созвездия I/Q
-// -----------------------------------------------------------------------------
 void drawPolarGrid() {
     ImDrawList* dl = ImPlot::GetPlotDrawList();
-    const ImU32 gridCol = IM_COL32(130, 145, 175, 70);
-    const ImU32 axisCol = IM_COL32(150, 170, 200, 95);
+    const ImU32 gridCol = IM_COL32(45, 212, 191, 52);
+    const ImU32 axisCol = IM_COL32(148, 163, 184, 85);
 
     const float radii[] = {500.0f, 1000.0f, 1500.0f, 2000.0f};
     constexpr int segs = 72;
@@ -587,20 +716,153 @@ void drawPolarGrid() {
     dl->AddLine(ImPlot::PlotToPixels(0.0, -2200.0), ImPlot::PlotToPixels(0.0, 2200.0), axisCol, 1.0f);
 }
 
-void applyModernDarkTheme() {
-    ImGui::StyleColorsDark();
+// 3 уникальные темы оформления PracticeSDR Studio
+void applyStudioTheme(int themeIdx) {
     ImGuiStyle& st = ImGui::GetStyle();
-    st.WindowRounding = 6.0f;
-    st.FrameRounding = 4.0f;
-    st.GrabRounding = 4.0f;
-    st.ChildRounding = 5.0f;
+    st.WindowRounding = 9.0f;
+    st.ChildRounding = 9.0f;
+    st.FrameRounding = 6.0f;
+    st.PopupRounding = 7.0f;
+    st.GrabRounding = 6.0f;
+    st.TabRounding = 6.0f;
+    st.WindowBorderSize = 1.0f;
+    st.ChildBorderSize = 1.0f;
+    st.FrameBorderSize = 0.0f;
     st.ItemSpacing = ImVec2(8, 6);
-    st.FramePadding = ImVec2(8, 4);
-    st.Colors[ImGuiCol_WindowBg] = ImVec4(0.08f, 0.09f, 0.12f, 1.0f);
-    st.Colors[ImGuiCol_ChildBg] = ImVec4(0.11f, 0.12f, 0.16f, 1.0f);
-    st.Colors[ImGuiCol_Header] = ImVec4(0.18f, 0.34f, 0.56f, 0.75f);
-    st.Colors[ImGuiCol_Button] = ImVec4(0.18f, 0.36f, 0.60f, 0.85f);
-    st.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.24f, 0.46f, 0.74f, 1.0f);
+    st.FramePadding = ImVec2(9, 5);
+    st.WindowPadding = ImVec2(10, 8);
+
+    if (themeIdx == 1) {
+        // Тема 1: Nordic Light (светлая инженерная тема)
+        ImGui::StyleColorsLight();
+        ImPlot::StyleColorsLight();
+        ImVec4* c = st.Colors;
+        c[ImGuiCol_WindowBg]         = ImVec4(0.945f, 0.955f, 0.970f, 1.00f);
+        c[ImGuiCol_ChildBg]          = ImVec4(0.985f, 0.990f, 0.996f, 1.00f);
+        c[ImGuiCol_Border]           = ImVec4(0.800f, 0.835f, 0.885f, 1.00f);
+        c[ImGuiCol_FrameBg]          = ImVec4(0.910f, 0.928f, 0.955f, 1.00f);
+        c[ImGuiCol_Button]           = ImVec4(0.240f, 0.360f, 0.840f, 0.88f);
+        c[ImGuiCol_ButtonHovered]    = ImVec4(0.300f, 0.430f, 0.920f, 1.00f);
+        c[ImGuiCol_ButtonActive]     = ImVec4(0.190f, 0.290f, 0.720f, 1.00f);
+        c[ImGuiCol_Tab]              = ImVec4(0.870f, 0.895f, 0.935f, 1.00f);
+        c[ImGuiCol_TabActive]        = ImVec4(0.240f, 0.360f, 0.840f, 1.00f);
+        c[ImGuiCol_TabHovered]       = ImVec4(0.340f, 0.460f, 0.900f, 0.90f);
+        c[ImGuiCol_SliderGrab]       = ImVec4(0.240f, 0.360f, 0.840f, 1.00f);
+        c[ImGuiCol_CheckMark]        = ImVec4(0.240f, 0.360f, 0.840f, 1.00f);
+        return;
+    }
+
+    ImGui::StyleColorsDark();
+    ImPlot::StyleColorsDark();
+    ImVec4* c = st.Colors;
+
+    if (themeIdx == 2) {
+        // Тема 2: Phosphor Scope (классический люминофорный осциллограф)
+        c[ImGuiCol_WindowBg]         = ImVec4(0.035f, 0.055f, 0.045f, 1.00f);
+        c[ImGuiCol_ChildBg]          = ImVec4(0.052f, 0.082f, 0.066f, 1.00f);
+        c[ImGuiCol_Border]           = ImVec4(0.110f, 0.310f, 0.210f, 0.85f);
+        c[ImGuiCol_FrameBg]          = ImVec4(0.075f, 0.130f, 0.100f, 1.00f);
+        c[ImGuiCol_FrameBgHovered]   = ImVec4(0.105f, 0.195f, 0.145f, 1.00f);
+        c[ImGuiCol_Button]           = ImVec4(0.095f, 0.380f, 0.230f, 0.90f);
+        c[ImGuiCol_ButtonHovered]    = ImVec4(0.135f, 0.520f, 0.310f, 1.00f);
+        c[ImGuiCol_ButtonActive]     = ImVec4(0.075f, 0.300f, 0.180f, 1.00f);
+        c[ImGuiCol_SliderGrab]       = ImVec4(0.220f, 0.950f, 0.560f, 1.00f);
+        c[ImGuiCol_CheckMark]        = ImVec4(0.220f, 0.950f, 0.560f, 1.00f);
+        c[ImGuiCol_Tab]              = ImVec4(0.068f, 0.125f, 0.095f, 1.00f);
+        c[ImGuiCol_TabActive]        = ImVec4(0.105f, 0.420f, 0.255f, 1.00f);
+        c[ImGuiCol_TabHovered]       = ImVec4(0.135f, 0.500f, 0.300f, 0.90f);
+        return;
+    }
+
+    // Тема 0 (по умолчанию): Carbon Violet (графит + электрический фиолетовый + мята + янтарь)
+    c[ImGuiCol_WindowBg]        = ImVec4(0.062f, 0.058f, 0.090f, 1.00f);
+    c[ImGuiCol_ChildBg]         = ImVec4(0.092f, 0.088f, 0.132f, 1.00f);
+    c[ImGuiCol_Border]          = ImVec4(0.220f, 0.195f, 0.340f, 0.90f);
+    c[ImGuiCol_FrameBg]         = ImVec4(0.135f, 0.128f, 0.195f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]  = ImVec4(0.185f, 0.172f, 0.268f, 1.00f);
+    c[ImGuiCol_FrameBgActive]   = ImVec4(0.320f, 0.220f, 0.580f, 1.00f);
+    c[ImGuiCol_Header]          = ImVec4(0.320f, 0.230f, 0.580f, 0.72f);
+    c[ImGuiCol_HeaderHovered]   = ImVec4(0.420f, 0.300f, 0.740f, 0.88f);
+    c[ImGuiCol_HeaderActive]    = ImVec4(0.490f, 0.350f, 0.860f, 1.00f);
+    c[ImGuiCol_Button]          = ImVec4(0.360f, 0.260f, 0.660f, 0.90f);
+    c[ImGuiCol_ButtonHovered]   = ImVec4(0.460f, 0.340f, 0.800f, 1.00f);
+    c[ImGuiCol_ButtonActive]    = ImVec4(0.280f, 0.200f, 0.540f, 1.00f);
+    c[ImGuiCol_SliderGrab]      = ImVec4(0.650f, 0.520f, 0.980f, 0.96f);
+    c[ImGuiCol_SliderGrabActive]= ImVec4(0.760f, 0.660f, 1.000f, 1.00f);
+    c[ImGuiCol_CheckMark]       = ImVec4(0.220f, 0.920f, 0.740f, 1.00f);
+    c[ImGuiCol_Tab]             = ImVec4(0.125f, 0.118f, 0.182f, 1.00f);
+    c[ImGuiCol_TabHovered]      = ImVec4(0.440f, 0.320f, 0.780f, 0.90f);
+    c[ImGuiCol_TabActive]       = ImVec4(0.360f, 0.260f, 0.660f, 1.00f);
+    c[ImGuiCol_Separator]       = ImVec4(0.230f, 0.205f, 0.350f, 0.85f);
+}
+
+void drawKpiCard(const char* id, const char* title, const std::string& value,
+                 const std::string& sub, ImVec4 accent, float width) {
+    ImGui::BeginChild(id, ImVec2(width, 54.0f), true, ImGuiWindowFlags_NoScrollbar);
+    ImGui::TextDisabled("%s", title);
+    ImGui::TextColored(accent, "%s", value.c_str());
+    if (!sub.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", sub.c_str());
+    }
+    ImGui::EndChild();
+}
+
+void renderTimePlot(const std::vector<float>& procI, const std::vector<float>& procQ,
+                    const std::vector<float>& magBuf, ImVec2 size) {
+    if (ImPlot::BeginPlot("Сигнал во времени (I, Q, |z|)", size)) {
+        ImPlot::SetupAxes("Отсчёты", "Амплитуда");
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0, VIEW_SAMPLES, ImGuiCond_Always);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, -2200, 2200, ImGuiCond_Once);
+
+        ImPlot::SetNextLineStyle(ImVec4(0.22f, 0.74f, 0.97f, 0.92f), 1.3f); // Sky
+        ImPlot::PlotLine("I (In-Phase)", procI.data(), VIEW_SAMPLES);
+
+        ImPlot::SetNextLineStyle(ImVec4(0.98f, 0.45f, 0.38f, 0.90f), 1.3f); // Coral
+        ImPlot::PlotLine("Q (Quadrature)", procQ.data(), VIEW_SAMPLES);
+
+        ImPlot::SetNextLineStyle(ImVec4(0.18f, 0.85f, 0.65f, 0.96f), 1.6f); // Emerald
+        ImPlot::PlotLine("|z| (Огибающая)", magBuf.data(), VIEW_SAMPLES);
+        ImPlot::EndPlot();
+    }
+}
+
+void renderPolarPlot(const std::vector<float>& procI, const std::vector<float>& procQ,
+                     const std::vector<float>& symI, const std::vector<float>& symQ,
+                     bool showAll, bool showSymbols, ImVec2 size) {
+    if (ImPlot::BeginPlot("Полярное созвездие I/Q (Gardner CDR)", size, ImPlotFlags_Equal)) {
+        ImPlot::SetupAxes("I (In-Phase)", "Q (Quadrature)");
+        ImPlot::SetupAxisLimits(ImAxis_X1, -2200, 2200, ImGuiCond_Once);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, -2200, 2200, ImGuiCond_Once);
+
+        drawPolarGrid();
+
+        if (showAll) {
+            ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 1.8f, ImVec4(0.38f, 0.64f, 0.98f, 0.30f), IMPLOT_AUTO);
+            ImPlot::PlotScatter("Все отсчёты (после фильтра)", procI.data(), procQ.data(), VIEW_SAMPLES);
+        }
+        if (showSymbols && !symI.empty()) {
+            ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 3.3f, ImVec4(0.96f, 0.68f, 0.16f, 0.96f), IMPLOT_AUTO);
+            ImPlot::PlotScatter("Стробы символов (CDR)", symI.data(), symQ.data(), static_cast<int>(symI.size()));
+        }
+        ImPlot::EndPlot();
+    }
+}
+
+void renderWaterfallPlot(const std::vector<float>& wfData, ImPlotColormap cmap,
+                         float wfScaleMax, float width, float height) {
+    ImPlot::PushColormap(cmap);
+    if (ImPlot::BeginPlot("Водопад (Waterfall)", ImVec2(width, height))) {
+        ImPlot::SetupAxes("Окно сигнала", "История кадров", ImPlotAxisFlags_Lock, ImPlotAxisFlags_Lock);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0, WF_COLS, ImGuiCond_Always);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0, WF_ROWS, ImGuiCond_Always);
+        ImPlot::PlotHeatmap("##wf", wfData.data(), WF_ROWS, WF_COLS, 0.0, wfScaleMax, nullptr,
+                            ImPlotPoint(0, 0), ImPlotPoint(WF_COLS, WF_ROWS));
+        ImPlot::EndPlot();
+    }
+    ImGui::SameLine();
+    ImPlot::ColormapScale("##wf_scale", 0.0, wfScaleMax, ImVec2(64, height));
+    ImPlot::PopColormap();
 }
 
 } // namespace
@@ -622,8 +884,8 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
     SDL_Window* window = SDL_CreateWindow(
-        "PracticeSDR — Интерактивный дашборд ADALM-Pluto (ImGui + ImPlot + Gardner CDR)",
-        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1520, 920,
+        "PracticeSDR Studio — ADALM-Pluto Workspace (ImGui + ImPlot + Gardner CDR)",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1540, 930,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
     );
     if (!window) {
@@ -639,7 +901,8 @@ int main(int argc, char** argv) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImPlot::CreateContext();
-    applyModernDarkTheme();
+    int themeIdx = 0;
+    applyStudioTheme(themeIdx);
 
     ImGuiIO& io = ImGui::GetIO();
     const char* fontCandidates[] = {
@@ -661,16 +924,18 @@ int main(int argc, char** argv) {
 
     std::thread worker(sdrWorkerLoop);
 
-    // Состояние GUI
     enum class SourceMode { LiveSdr = 0, PcmFile = 1, OfflineSim = 2 };
     SourceMode sourceMode = SourceMode::LiveSdr;
 
     bool paused = false;
     bool rxMatchedFilter = true;
     bool autoGardner = true;
+    bool polarShowAll = true;
+    bool polarShowSymbols = true;
     int manualPhase = 9;
     float playbackSpeed = 0.50f;
-    float wfGamma = 0.55f;
+    float wfGamma = 0.85f;
+    float wfScaleMax = 1800.0f;
     int wfColormapIdx = 0;
 
     char pcmPath[256] = "rxdata.pcm";
@@ -709,7 +974,7 @@ int main(int argc, char** argv) {
         "Greys (оттенки серого)"
     };
 
-    pushLog("GUI запущен. Выберите Live SDR, PCM файл или Офлайн-симуляцию.");
+    pushLog("PracticeSDR Studio запущен. Антидребезг железа: 300 мс, сброс RX: 8 буферов.");
 
     bool quit = false;
     while (!quit) {
@@ -722,7 +987,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Обновление данных окна обзора
         bool needWfPush = false;
         if (sourceMode == SourceMode::LiveSdr) {
             if (!paused && g_hasLiveFrame.exchange(false)) {
@@ -746,7 +1010,6 @@ int main(int argc, char** argv) {
             std::copy(fileQ.begin() + off, fileQ.begin() + off + VIEW_SAMPLES, viewQ.begin());
         }
 
-        // Согласованная фильтрация RX
         if (rxMatchedFilter) {
             applyMatchedFilter(viewI, viewQ, procI, procQ, SAMPLES_PER_BIT);
         } else {
@@ -754,15 +1017,21 @@ int main(int argc, char** argv) {
             procQ = viewQ;
         }
 
+        float peakMag = 0.0f;
+        double sumPower = 0.0;
         for (int i = 0; i < VIEW_SAMPLES; ++i) {
-            magBuf[i] = std::hypot(procI[i], procQ[i]);
+            const float m = std::hypot(procI[i], procQ[i]);
+            magBuf[i] = m;
+            if (m > peakMag) peakMag = m;
+            sumPower += static_cast<double>(m) * static_cast<double>(m);
         }
+        const float rmsPower = static_cast<float>(std::sqrt(sumPower / VIEW_SAMPLES));
+        const float powerDbfs = 20.0f * std::log10(std::max(rmsPower, 1e-3f) / 2048.0f);
 
         if (needWfPush) {
-            pushWaterfallRow(wfData, magBuf, wfGamma);
+            pushWaterfallRow(wfData, magBuf, wfGamma, wfScaleMax);
         }
 
-        // Символьная синхронизация: Gardner CDR или ручная фаза
         if (autoGardner) {
             cdrTel = runGardnerCdr(procI, procQ, symI, symQ, SAMPLES_PER_BIT, cdrIntegrator, cdrPhaseOffset);
         } else {
@@ -778,7 +1047,6 @@ int main(int argc, char** argv) {
             cdrTel.activeSymbols = static_cast<int>(symI.size());
         }
 
-        // Начало кадра ImGui
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
@@ -790,92 +1058,59 @@ int main(int argc, char** argv) {
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-        // ---------------------------------------------------------------------
-        // Верхняя панель статуса (Top Navbar)
-        // ---------------------------------------------------------------------
-        {
-            ImVec4 statusCol(0.55f, 0.75f, 1.0f, 1.0f);
+        
+        // Верхняя приборная лента (Command Ribbon) + 4 KPI-карточки
+        
+            ImVec4 statusCol(0.65f, 0.52f, 0.98f, 1.0f);
             std::string statusText;
             if (sourceMode == SourceMode::LiveSdr) {
                 if (!g_radio.running.load()) {
-                    statusText = "[ЖИВОЙ ЭФИР SDR: ОЖИДАНИЕ]";
-                    statusCol = ImVec4(0.95f, 0.78f, 0.30f, 1.0f);
+                    statusText = "SDR ОЖИДАНИЕ";
+                    statusCol = ImVec4(0.96f, 0.68f, 0.16f, 1.0f);
                 } else if (g_radio.txEnabled.load() && g_radio.radioMode.load() == 2) {
-                    statusText = "[SDR: RX + TX АКТИВНЫ]";
-                    statusCol = ImVec4(0.30f, 0.90f, 0.45f, 1.0f);
+                    statusText = "SDR ДУПЛЕКС";
+                    statusCol = ImVec4(0.18f, 0.88f, 0.66f, 1.0f);
+                } else if (g_radio.radioMode.load() == 1) {
+                    statusText = g_radio.txEnabled.load() ? "SDR TX" : "SDR TX ПАУЗА";
+                    statusCol = ImVec4(0.96f, 0.68f, 0.16f, 1.0f);
                 } else {
-                    statusText = "[SDR: ТОЛЬКО RX (TX ОСТАНОВЛЕН)]";
-                    statusCol = ImVec4(0.35f, 0.80f, 1.0f, 1.0f);
+                    statusText = "SDR RX";
+                    statusCol = ImVec4(0.22f, 0.78f, 0.98f, 1.0f);
                 }
             } else if (sourceMode == SourceMode::PcmFile) {
-                statusText = paused ? "[PCM ФАЙЛ: ПАУЗА]" : "[PCM ФАЙЛ: ВОСПРОИЗВЕДЕНИЕ]";
-                statusCol = paused ? ImVec4(0.95f, 0.55f, 0.30f, 1.0f) : ImVec4(0.45f, 0.85f, 1.0f, 1.0f);
+                statusText = paused ? "PCM ПАУЗА" : "PCM ИГРАЕТ";
+                statusCol = paused ? ImVec4(0.96f, 0.68f, 0.16f, 1.0f) : ImVec4(0.22f, 0.78f, 0.98f, 1.0f);
             } else {
-                statusText = paused ? "[ОФЛАЙН-СИМУЛЯЦИЯ: ПАУЗА]" : "[ОФЛАЙН-СИМУЛЯЦИЯ BPSK]";
-                statusCol = ImVec4(0.75f, 0.60f, 1.0f, 1.0f);
+                statusText = paused ? "SIM ПАУЗА" : "SIM BPSK/QPSK";
+                statusCol = ImVec4(0.76f, 0.56f, 0.98f, 1.0f);
             }
 
-            ImGui::TextColored(statusCol, "%s", statusText.c_str());
-            ImGui::SameLine(0.0f, 20.0f);
-            if (ImGui::Button(paused ? "Продолжить (Пробел)" : "Пауза (Пробел)")) {
-                paused = !paused;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Очистить WF")) {
-                wfData.assign(WF_ROWS * WF_COLS, 0.0f);
-            }
-            ImGui::SameLine(0.0f, 24.0f);
-            ImGui::TextDisabled("FPS: %.0f | Окно: %d отсч. | SPS: %d", io.Framerate, VIEW_SAMPLES, SAMPLES_PER_BIT);
-            ImGui::Separator();
-        }
+            ImGui::BeginChild("TopRibbon", ImVec2(0, 40), true, ImGuiWindowFlags_NoScrollbar);
+            ImGui::TextColored(ImVec4(0.65f, 0.52f, 0.98f, 1.0f), "PRAC // SDR STUDIO");
+            ImGui::SameLine(0.0f, 12.0f);
+            ImGui::TextColored(statusCol, "[%s]", statusText.c_str());
+            ImGui::SameLine(0.0f, 16.0f);
 
-        // ---------------------------------------------------------------------
-        // Левая боковая панель управления
-        // ---------------------------------------------------------------------
-        ImGui::BeginChild("Sidebar", ImVec2(370, 0), true);
-
-        if (ImGui::CollapsingHeader("1. Источник сигнала и ADALM-Pluto", ImGuiTreeNodeFlags_DefaultOpen)) {
-            int radioMode = g_radio.radioMode.load();
-            const char* modeItems[] = {"Приём (RX)", "Передача (TX)", "Дуплекс (TX + RX)"};
-            if (ImGui::Combo("Режим платы", &radioMode, modeItems, 3)) {
-                g_radio.radioMode.store(radioMode);
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(g_radio.cfgMutex);
-                ImGui::InputText("URI / IP платы", g_radio.uri, sizeof(g_radio.uri));
-                if (ImGui::SmallButton("usb:")) std::snprintf(g_radio.uri, sizeof(g_radio.uri), "usb:");
-                ImGui::SameLine();
-                if (ImGui::SmallButton("192.168.2.1")) std::snprintf(g_radio.uri, sizeof(g_radio.uri), "192.168.2.1");
-
-                if (ImGui::InputText("Текст для TX", g_radio.txText, sizeof(g_radio.txText))) {
-                    g_radio.txRebuildNeeded.store(true);
-                }
-            }
-
-            if (ImGui::Button("Запустить SDR", ImVec2(110, 0))) {
+            if (ImGui::Button("Старт SDR")) {
                 sourceMode = SourceMode::LiveSdr;
                 g_radio.txEnabled.store(true);
                 g_radio.running.store(true);
             }
             ImGui::SameLine();
-            if (ImGui::Button("Стоп всё", ImVec2(95, 0))) {
+            if (ImGui::Button("Стоп")) {
                 g_radio.running.store(false);
             }
             ImGui::SameLine();
-            if (ImGui::Button("Стоп TX", ImVec2(105, 0))) {
+            if (ImGui::Button("Стоп TX")) {
                 g_radio.txEnabled.store(false);
-                pushLog("Передатчик TX остановлен (RX продолжает работу).");
+                pushLog("TX остановлен (RX продолжает работу).");
             }
-
-            ImGui::Separator();
-            ImGui::InputText("Путь к PCM", pcmPath, sizeof(pcmPath));
-            if (ImGui::Button("Читать из PCM файла", ImVec2(165, 0))) {
+            ImGui::SameLine(0.0f, 16.0f);
+            if (ImGui::Button("PCM")) {
                 g_radio.running.store(false);
                 if (loadPcmFile(pcmPath, fileI, fileQ)) {
                     sourceMode = SourceMode::PcmFile;
                     exactOffset = 0.0;
-                    // Найти область максимальной энергии для быстрого перехода к пакету
                     float bestMag = 0.0f;
                     peakOffset = 0;
                     for (size_t i = 0; i + VIEW_SAMPLES < fileI.size(); i += 200) {
@@ -885,189 +1120,358 @@ int main(int argc, char** argv) {
                             peakOffset = static_cast<int>(i);
                         }
                     }
-                    rebuildWaterfallHistory(fileI, fileQ, 0, BASE_STEP_AT_2X * (playbackSpeed / 2.0f), wfGamma, wfData);
+                    rebuildWaterfallHistory(fileI, fileQ, 0, BASE_STEP_AT_2X * (playbackSpeed / 2.0f),
+                                            wfGamma, wfScaleMax, wfData);
                 }
             }
             ImGui::SameLine();
-            if (ImGui::Button("Офлайн-симуляция", ImVec2(165, 0))) {
+            if (ImGui::Button("Симуляция")) {
                 g_radio.running.store(false);
                 std::string msg;
                 {
                     std::lock_guard<std::mutex> lock(g_radio.cfgMutex);
                     msg = g_radio.txText;
                 }
-                generateOfflineStream(msg, g_radio.txPulseShaping.load(), fileI, fileQ);
+                generateOfflineStream(msg, g_radio.txPulseShaping.load(),
+                                      g_radio.modulation.load(), g_radio.txAmplitude.load(),
+                                      fileI, fileQ);
                 sourceMode = SourceMode::OfflineSim;
                 exactOffset = 0.0;
                 peakOffset = 1920;
-                rebuildWaterfallHistory(fileI, fileQ, 0, BASE_STEP_AT_2X * (playbackSpeed / 2.0f), wfGamma, wfData);
-                pushLog("Запущена офлайн-симуляция BPSK (CFO=320 Гц + AWGN).");
+                rebuildWaterfallHistory(fileI, fileQ, 0, BASE_STEP_AT_2X * (playbackSpeed / 2.0f),
+                                        wfGamma, wfScaleMax, wfData);
+                pushLog("Запущена офлайн-симуляция (CFO=480 Гц).");
             }
-        }
-
-        if (sourceMode != SourceMode::LiveSdr && fileI.size() >= VIEW_SAMPLES) {
-            if (ImGui::CollapsingHeader("2. Навигация по файлу / симуляции", ImGuiTreeNodeFlags_DefaultOpen)) {
-                sliderFloatDoubleClick("Скорость", &playbackSpeed, 0.05f, 2.00f, "%.2fx");
-
-                const int maxOff = static_cast<int>(fileI.size() - VIEW_SAMPLES);
-                int curOff = static_cast<int>(exactOffset);
-                bool scrubbed = false;
-
-                if (sliderIntDoubleClick("Весь файл", &curOff, 0, maxOff)) {
-                    exactOffset = static_cast<double>(curOff);
-                    scrubbed = true;
-                }
-
-                const int zoneMin = std::max(0, peakOffset - 6000);
-                const int zoneMax = std::min(maxOff, peakOffset + 12000);
-                int fineOff = std::clamp(curOff, zoneMin, zoneMax);
-                if (sliderIntDoubleClick("Зона пакета", &fineOff, zoneMin, zoneMax)) {
-                    exactOffset = static_cast<double>(fineOff);
-                    scrubbed = true;
-                }
-
-                if (ImGui::SmallButton("В начало")) { exactOffset = 0.0; scrubbed = true; }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("-500")) { exactOffset = std::max(0.0, exactOffset - 500.0); scrubbed = true; }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("К пакету")) { exactOffset = static_cast<double>(std::max(0, peakOffset - 1000)); scrubbed = true; }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("+500")) { exactOffset = std::min(static_cast<double>(maxOff), exactOffset + 500.0); scrubbed = true; }
-
-                if (scrubbed) {
-                    rebuildWaterfallHistory(fileI, fileQ, static_cast<size_t>(exactOffset),
-                                            BASE_STEP_AT_2X * (playbackSpeed / 2.0f), wfGamma, wfData);
-                }
+            ImGui::SameLine(0.0f, 16.0f);
+            if (ImGui::Button(paused ? "Продолжить [Пробел]" : "Пауза [Пробел]")) {
+                paused = !paused;
             }
-        }
-
-        if (ImGui::CollapsingHeader("3. Усиление и частота (двойной клик = ввод)", ImGuiTreeNodeFlags_DefaultOpen)) {
-            float rxG = g_radio.rxGain.load();
-            if (sliderFloatDoubleClick("Усиление RX (дБ)", &rxG, 0.0f, 70.0f, "%.1f дБ")) {
-                g_radio.rxGain.store(rxG);
-                g_radio.gainDirty.store(true);
-            }
-            float txG = g_radio.txGain.load();
-            if (sliderFloatDoubleClick("Мощность TX (дБ)", &txG, -80.0f, 0.0f, "%.1f дБ")) {
-                g_radio.txGain.store(txG);
-                g_radio.gainDirty.store(true);
-            }
-            float freqMhz = static_cast<float>(g_radio.rxFreqHz.load() / 1e6);
-            if (sliderFloatDoubleClick("Несущая (МГц)", &freqMhz, 70.0f, 6000.0f, "%.2f МГц")) {
-                g_radio.rxFreqHz.store(static_cast<double>(freqMhz) * 1e6);
-                g_radio.txFreqHz.store(static_cast<double>(freqMhz) * 1e6);
-                g_radio.freqDirty.store(true);
-            }
-        }
-
-        if (ImGui::CollapsingHeader("4. ЦОС и символьная синхронизация", ImGuiTreeNodeFlags_DefaultOpen)) {
-            bool txConv = g_radio.txPulseShaping.load();
-            if (ImGui::Checkbox("Формирующий фильтр TX (Свёртка TX)", &txConv)) {
-                g_radio.txPulseShaping.store(txConv);
-                g_radio.txRebuildNeeded.store(true);
-            }
-            ImGui::Checkbox("Согласованный фильтр RX (Свёртка RX)", &rxMatchedFilter);
-            ImGui::Checkbox("Авто-синхронизация (Gardner CDR)", &autoGardner);
-
-            if (!autoGardner) {
-                sliderIntDoubleClick("Ручная фаза (0..9)", &manualPhase, 0, SAMPLES_PER_BIT - 1);
-            } else {
-                const ImVec4 lockCol = cdrTel.locked
-                    ? ImVec4(0.30f, 0.92f, 0.45f, 1.0f)
-                    : ImVec4(0.95f, 0.72f, 0.25f, 1.0f);
-                ImGui::TextColored(lockCol, "Статус CDR: %s", cdrTel.locked ? "ЗАХВАТ" : "ПОИСК");
-                ImGui::Text("Фаза: %.2f | Ошибка TED: %.3f | Симв: %d",
-                            cdrTel.lockedPhase, cdrTel.meanTedError, cdrTel.activeSymbols);
-            }
-        }
-
-        if (ImGui::CollapsingHeader("5. Настройки водопада", ImGuiTreeNodeFlags_DefaultOpen)) {
-            sliderFloatDoubleClick("Гамма WF", &wfGamma, 0.20f, 2.50f, "%.2f");
-            ImGui::Combo("Палитра", &wfColormapIdx, colormapNames, 6);
-        }
-
-        if (ImGui::CollapsingHeader("6. Журнал событий")) {
-            ImGui::BeginChild("LogBox", ImVec2(0, 120), true);
-            {
-                std::lock_guard<std::mutex> lock(g_logMutex);
-                for (const auto& line : g_eventLog) {
-                    ImGui::TextWrapped("%s", line.c_str());
-                }
+            ImGui::SameLine();
+            if (ImGui::Button("Сброс WF")) {
+                wfData.assign(WF_ROWS * WF_COLS, 0.0f);
             }
             ImGui::EndChild();
+
+            // Ряд из 4 KPI-карточек телеметрии
+            const float totalW = ImGui::GetContentRegionAvail().x;
+            const float cardW = (totalW - 24.0f) / 4.0f;
+            char buf1[64], buf2[64], buf3[64], buf4[64];
+            std::snprintf(buf1, sizeof(buf1), "%.3f / %.3f МГц",
+                          g_radio.rxFreqHz.load() / 1e6, g_radio.txFreqHz.load() / 1e6);
+            std::snprintf(buf2, sizeof(buf2), "%.0f  (%.1f дБFS)", peakMag, powerDbfs);
+            std::snprintf(buf3, sizeof(buf3), "%+.1f Гц", cdrTel.estimatedCfoHz);
+            std::snprintf(buf4, sizeof(buf4), "%s  (TED %.3f)",
+                          cdrTel.locked ? "ЗАХВАТ" : "ПОИСК", cdrTel.meanTedError);
+
+            drawKpiCard("kpi1", "ЧАСТОТЫ RX / TX", buf1, "", ImVec4(0.22f, 0.78f, 0.98f, 1.0f), cardW);
+            ImGui::SameLine();
+            drawKpiCard("kpi2", "УРОВЕНЬ СИГНАЛА (|z|)", buf2, "", ImVec4(0.18f, 0.88f, 0.66f, 1.0f), cardW);
+            ImGui::SameLine();
+            drawKpiCard("kpi3", "ОЦЕНКА CFO", buf3, "", ImVec4(0.65f, 0.52f, 0.98f, 1.0f), cardW);
+            ImGui::SameLine();
+            drawKpiCard("kpi4", "GARDNER CDR", buf4, "",
+                        cdrTel.locked ? ImVec4(0.18f, 0.88f, 0.66f, 1.0f) : ImVec4(0.96f, 0.68f, 0.16f, 1.0f),
+                        cardW);
         }
 
-        ImGui::EndChild();
-        ImGui::SameLine();
+        const float mainH = ImGui::GetContentRegionAvail().y - 30.0f;
+        const float inspectorW = 355.0f;
+        const float workspaceW = ImGui::GetContentRegionAvail().x - inspectorW - 8.0f;
 
-        // ---------------------------------------------------------------------
-        // Правая рабочая область: 3 синхронных графика ImPlot
-        // ---------------------------------------------------------------------
-        ImGui::BeginChild("PlotsArea", ImVec2(0, 0), false);
-        const ImVec2 avail = ImGui::GetContentRegionAvail();
-        const float topHeight = avail.y * 0.44f;
-        const float bottomHeight = avail.y - topHeight - 8.0f;
+        
+        // Левая основная область графиков (асимметричный дашборд + вкладки)
+        
+        ImGui::BeginChild("Workspace", ImVec2(workspaceW, mainH), true);
+        if (ImGui::BeginTabBar("MainTabs")) {
+            if (ImGui::BeginTabItem("Панель приборов")) {
+                const ImVec2 avail = ImGui::GetContentRegionAvail();
+                const float leftColW = avail.x * 0.58f;
+                const float rightColW = avail.x - leftColW - 8.0f;
+                const float topH = avail.y * 0.52f;
+                const float botH = avail.y - topH - 6.0f;
 
-        // График 1: Сигнал во времени (I, Q, |z|)
-        if (ImPlot::BeginPlot("Сигнал во времени (I, Q, |z|)", ImVec2(-1, topHeight))) {
-            ImPlot::SetupAxes("Отсчёты", "Амплитуда");
-            ImPlot::SetupAxisLimits(ImAxis_X1, 0, VIEW_SAMPLES, ImGuiCond_Always);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, -2200, 2200, ImGuiCond_Once);
+                ImGui::BeginChild("LeftCharts", ImVec2(leftColW, avail.y), false);
+                renderTimePlot(procI, procQ, magBuf, ImVec2(-1, topH));
+                renderWaterfallPlot(wfData, colormaps[wfColormapIdx], wfScaleMax, leftColW - 72.0f, botH);
+                ImGui::EndChild();
 
-            ImPlot::SetNextLineStyle(ImVec4(0.25f, 0.58f, 1.0f, 0.90f), 1.2f);
-            ImPlot::PlotLine("I (In-Phase)", procI.data(), VIEW_SAMPLES);
+                ImGui::SameLine();
 
-            ImPlot::SetNextLineStyle(ImVec4(0.95f, 0.32f, 0.32f, 0.90f), 1.2f);
-            ImPlot::PlotLine("Q (Quadrature)", procQ.data(), VIEW_SAMPLES);
-
-            ImPlot::SetNextLineStyle(ImVec4(0.25f, 0.90f, 0.45f, 0.95f), 1.5f);
-            ImPlot::PlotLine("|z| (Огибающая)", magBuf.data(), VIEW_SAMPLES);
-            ImPlot::EndPlot();
-        }
-
-        // Нижний ряд: Созвездие I/Q слева + Водопад справа
-        const float leftW = avail.x * 0.44f;
-        const float rightW = avail.x - leftW - 72.0f;
-
-        if (ImPlot::BeginPlot("Полярное созвездие I/Q (Gardner CDR)", ImVec2(leftW, bottomHeight), ImPlotFlags_Equal)) {
-            ImPlot::SetupAxes("I", "Q");
-            ImPlot::SetupAxisLimits(ImAxis_X1, -2200, 2200, ImGuiCond_Once);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, -2200, 2200, ImGuiCond_Once);
-
-            drawPolarGrid();
-
-            ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 1.8f, ImVec4(0.65f, 0.42f, 0.95f, 0.28f), IMPLOT_AUTO);
-            ImPlot::PlotScatter("Все отсчёты", procI.data(), procQ.data(), VIEW_SAMPLES);
-
-            if (!symI.empty()) {
-                ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 3.2f, ImVec4(0.20f, 0.95f, 0.45f, 0.95f), IMPLOT_AUTO);
-                ImPlot::PlotScatter("Стробы символов", symI.data(), symQ.data(), static_cast<int>(symI.size()));
+                ImGui::BeginChild("RightHero", ImVec2(rightColW, avail.y), false);
+                renderPolarPlot(procI, procQ, symI, symQ, polarShowAll, polarShowSymbols,
+                                ImVec2(-1, avail.y - 34.0f));
+                ImGui::TextDisabled("Фаза: %.2f | Шаг: %.4f | Активных симв.: %d",
+                                    cdrTel.lockedPhase, cdrTel.symbolStep, cdrTel.activeSymbols);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
             }
-            ImPlot::EndPlot();
+
+            if (ImGui::BeginTabItem("Осциллограмма")) {
+                const ImVec2 avail = ImGui::GetContentRegionAvail();
+                renderTimePlot(procI, procQ, magBuf, avail);
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Созвездие I/Q")) {
+                ImGui::Checkbox("Все отсчёты", &polarShowAll);
+                ImGui::SameLine();
+                ImGui::Checkbox("Стробы CDR", &polarShowSymbols);
+                const ImVec2 avail = ImGui::GetContentRegionAvail();
+                renderPolarPlot(procI, procQ, symI, symQ, polarShowAll, polarShowSymbols, avail);
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Водопад")) {
+                const ImVec2 avail = ImGui::GetContentRegionAvail();
+                renderWaterfallPlot(wfData, colormaps[wfColormapIdx], wfScaleMax, avail.x - 76.0f, avail.y);
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Отладка потока")) {
+                ImGui::TextColored(ImVec4(0.65f, 0.52f, 0.98f, 1.0f), "Счётчики потока SoapySDR");
+                ImGui::Separator();
+                ImGui::Columns(2, "diag_cols", false);
+                ImGui::Text("RX буферов принято:  %llu", static_cast<unsigned long long>(g_radio.rxOkCount.load()));
+                ImGui::Text("Ошибок readStream:   %llu", static_cast<unsigned long long>(g_radio.rxErrCount.load()));
+                ImGui::Text("TX буферов послано:  %llu", static_cast<unsigned long long>(g_radio.txOkCount.load()));
+                ImGui::Text("TX Failed:           %llu", static_cast<unsigned long long>(g_radio.txFailCount.load()));
+                ImGui::NextColumn();
+                ImGui::Text("Вызовов железа (HW): %llu", static_cast<unsigned long long>(g_radio.hwApplyCount.load()));
+                ImGui::Text("Сбросов RX (8 буф.): %llu", static_cast<unsigned long long>(g_radio.rxFlushCount.load()));
+                ImGui::Text("Пик |z| / Мощность:  %.1f / %.1f дБFS", peakMag, powerDbfs);
+                ImGui::Text("Оценка CFO:          %+.1f Гц (%.3f кГц)", cdrTel.estimatedCfoHz, cdrTel.estimatedCfoHz / 1000.0f);
+                ImGui::Columns(1);
+
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.65f, 0.52f, 0.98f, 1.0f), "Символьная синхронизация (Gardner CDR)");
+                ImGui::Separator();
+                ImGui::Text("Статус: %s | Фаза: %.3f | Шаг: %.4f отсч. | Ошибка TED: %.4f | Символов: %d",
+                            cdrTel.locked ? "ЗАХВАТ" : "ПОИСК",
+                            cdrTel.lockedPhase, cdrTel.symbolStep, cdrTel.meanTedError, cdrTel.activeSymbols);
+
+                ImGui::Spacing();
+                if (ImGui::Button("Сбросить счётчики")) g_radio.resetStats();
+                ImGui::SameLine();
+                if (ImGui::Button("Очистить журнал")) {
+                    std::lock_guard<std::mutex> lock(g_logMutex);
+                    g_eventLog.clear();
+                }
+
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.65f, 0.52f, 0.98f, 1.0f), "Журнал событий");
+                ImGui::BeginChild("DebugLogScroll", ImVec2(0, 0), true);
+                {
+                    std::lock_guard<std::mutex> lock(g_logMutex);
+                    for (const auto& line : g_eventLog) {
+                        ImGui::TextUnformatted(line.c_str());
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+
+            ImGui::EndTabBar();
         }
-
-        ImGui::SameLine();
-
-        ImPlot::PushColormap(colormaps[wfColormapIdx]);
-        if (ImPlot::BeginPlot("Водопад (Waterfall)", ImVec2(rightW, bottomHeight))) {
-            ImPlot::SetupAxes("Окно сигнала", "История кадров", ImPlotAxisFlags_Lock, ImPlotAxisFlags_Lock);
-            ImPlot::SetupAxisLimits(ImAxis_X1, 0, WF_COLS, ImGuiCond_Always);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, 0, WF_ROWS, ImGuiCond_Always);
-            ImPlot::PlotHeatmap("##wf", wfData.data(), WF_ROWS, WF_COLS, 0.0, 1.0, nullptr,
-                                ImPlotPoint(0, 0), ImPlotPoint(WF_COLS, WF_ROWS));
-            ImPlot::EndPlot();
-        }
-        ImGui::SameLine();
-        ImPlot::ColormapScale("##wf_scale", 0.0, 1.0, ImVec2(58, bottomHeight));
-        ImPlot::PopColormap();
-
         ImGui::EndChild();
+
+        ImGui::SameLine();
+
+        
+        // Правая компактная панель инспектора с 3 вкладками (Радио / ЦОС / Вид)
+        
+        ImGui::BeginChild("Inspector", ImVec2(inspectorW, mainH), true);
+        if (ImGui::BeginTabBar("InspectorTabs")) {
+            if (ImGui::BeginTabItem("Радио")) {
+                int radioMode = g_radio.radioMode.load();
+                const char* modeItems[] = {"Приём (RX)", "Передача (TX)", "Дуплекс (TX + RX)"};
+                if (ImGui::Combo("Режим", &radioMode, modeItems, 3)) {
+                    g_radio.radioMode.store(radioMode);
+                }
+
+                bool lb = g_radio.loopback.load();
+                if (ImGui::Checkbox("Внутренняя петля (loopback)", &lb)) {
+                    g_radio.loopback.store(lb);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(g_radio.cfgMutex);
+                    ImGui::InputText("URI / USB", g_radio.uri, sizeof(g_radio.uri));
+                    if (ImGui::SmallButton("usb:")) std::snprintf(g_radio.uri, sizeof(g_radio.uri), "usb:");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("192.168.2.1")) std::snprintf(g_radio.uri, sizeof(g_radio.uri), "192.168.2.1");
+
+                    if (ImGui::InputText("Текст TX", g_radio.txText, sizeof(g_radio.txText))) {
+                        g_radio.txRebuildNeeded.store(true);
+                    }
+                }
+
+                int mod = g_radio.modulation.load();
+                const char* modItems[] = {"BPSK", "QPSK"};
+                if (ImGui::Combo("Модуляция", &mod, modItems, 2)) {
+                    g_radio.modulation.store(mod);
+                    g_radio.txRebuildNeeded.store(true);
+                }
+
+                int txAmp = g_radio.txAmplitude.load();
+                if (sliderIntDoubleClick("Амплитуда TX", &txAmp, 100, 2047)) {
+                    g_radio.txAmplitude.store(txAmp);
+                    g_radio.txRebuildNeeded.store(true);
+                }
+
+                ImGui::Separator();
+                ImGui::TextDisabled("Железо AD9361 (антидребезг 300 мс, 2x клик = ввод)");
+
+                float rxG = g_radio.rxGain.load();
+                if (sliderFloatDoubleClick("RX Gain", &rxG, 0.0f, 70.0f, "%.1f дБ")) {
+                    g_radio.rxGain.store(rxG);
+                    g_radio.gainChangedAtMs.store(nowMs());
+                    g_radio.gainPending.store(true);
+                }
+                float txG = g_radio.txGain.load();
+                if (sliderFloatDoubleClick("TX Power", &txG, -80.0f, 0.0f, "%.1f дБ")) {
+                    g_radio.txGain.store(txG);
+                    g_radio.gainChangedAtMs.store(nowMs());
+                    g_radio.gainPending.store(true);
+                }
+                float rxFreqMhz = static_cast<float>(g_radio.rxFreqHz.load() / 1e6);
+                if (sliderFloatDoubleClick("RX Freq", &rxFreqMhz, 70.0f, 6000.0f, "%.3f МГц")) {
+                    g_radio.rxFreqHz.store(static_cast<double>(rxFreqMhz) * 1e6);
+                    g_radio.freqChangedAtMs.store(nowMs());
+                    g_radio.freqPending.store(true);
+                }
+                float txFreqMhz = static_cast<float>(g_radio.txFreqHz.load() / 1e6);
+                if (sliderFloatDoubleClick("TX Freq", &txFreqMhz, 70.0f, 6000.0f, "%.3f МГц")) {
+                    g_radio.txFreqHz.store(static_cast<double>(txFreqMhz) * 1e6);
+                    g_radio.freqChangedAtMs.store(nowMs());
+                    g_radio.freqPending.store(true);
+                }
+
+                if (ImGui::SmallButton("TX = RX")) {
+                    g_radio.txFreqHz.store(g_radio.rxFreqHz.load());
+                    g_radio.freqChangedAtMs.store(nowMs());
+                    g_radio.freqPending.store(true);
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("800 МГц")) {
+                    g_radio.rxFreqHz.store(800e6);
+                    g_radio.txFreqHz.store(800e6);
+                    g_radio.freqChangedAtMs.store(nowMs());
+                    g_radio.freqPending.store(true);
+                }
+                if (g_radio.gainPending.load() || g_radio.freqPending.load()) {
+                    ImGui::TextColored(ImVec4(0.96f, 0.68f, 0.16f, 1.0f), "Ожидание 300 мс перед записью...");
+                }
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("ЦОС / Файл")) {
+                bool txConv = g_radio.txPulseShaping.load();
+                if (ImGui::Checkbox("Свёртка TX (импульсный фильтр)", &txConv)) {
+                    g_radio.txPulseShaping.store(txConv);
+                    g_radio.txRebuildNeeded.store(true);
+                }
+                ImGui::Checkbox("Свёртка RX (согласованный фильтр)", &rxMatchedFilter);
+                ImGui::Checkbox("Авто-синхронизация (Gardner CDR)", &autoGardner);
+
+                if (!autoGardner) {
+                    sliderIntDoubleClick("Ручная фаза", &manualPhase, 0, SAMPLES_PER_BIT - 1);
+                } else {
+                    ImGui::TextColored(
+                        cdrTel.locked ? ImVec4(0.18f, 0.88f, 0.66f, 1.0f) : ImVec4(0.96f, 0.68f, 0.16f, 1.0f),
+                        "CDR: %s | Фаза %.2f | TED %.3f",
+                        cdrTel.locked ? "ЗАХВАТ" : "ПОИСК", cdrTel.lockedPhase, cdrTel.meanTedError);
+                }
+
+                ImGui::Separator();
+                ImGui::TextDisabled("Воспроизведение PCM / Симуляции");
+                ImGui::InputText("Путь PCM", pcmPath, sizeof(pcmPath));
+
+                if (sourceMode != SourceMode::LiveSdr && fileI.size() >= VIEW_SAMPLES) {
+                    sliderFloatDoubleClick("Скорость", &playbackSpeed, 0.05f, 2.00f, "%.2fx");
+                    const int maxOff = static_cast<int>(fileI.size() - VIEW_SAMPLES);
+                    int curOff = static_cast<int>(exactOffset);
+                    bool scrubbed = false;
+
+                    if (sliderIntDoubleClick("Весь файл", &curOff, 0, maxOff)) {
+                        exactOffset = static_cast<double>(curOff);
+                        scrubbed = true;
+                    }
+                    const int zoneMin = std::max(0, peakOffset - 6000);
+                    const int zoneMax = std::min(maxOff, peakOffset + 12000);
+                    int fineOff = std::clamp(curOff, zoneMin, zoneMax);
+                    if (sliderIntDoubleClick("Зона пакета", &fineOff, zoneMin, zoneMax)) {
+                        exactOffset = static_cast<double>(fineOff);
+                        scrubbed = true;
+                    }
+
+                    if (ImGui::SmallButton("В начало")) { exactOffset = 0.0; scrubbed = true; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("-500")) { exactOffset = std::max(0.0, exactOffset - 500.0); scrubbed = true; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("К пакету")) { exactOffset = static_cast<double>(std::max(0, peakOffset - 1000)); scrubbed = true; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("+500")) { exactOffset = std::min(static_cast<double>(maxOff), exactOffset + 500.0); scrubbed = true; }
+
+                    if (scrubbed) {
+                        rebuildWaterfallHistory(fileI, fileQ, static_cast<size_t>(exactOffset),
+                                                BASE_STEP_AT_2X * (playbackSpeed / 2.0f), wfGamma, wfScaleMax, wfData);
+                    }
+                } else {
+                    ImGui::TextDisabled("Нажмите «PCM» или «Симуляция» сверху для навигации.");
+                }
+                ImGui::EndTabItem();
+            }
+
+            if (ImGui::BeginTabItem("Вид")) {
+                const char* themeNames[] = {
+                    "Carbon Violet (Тёмная)",
+                    "Nordic Light (Светлая)",
+                    "Phosphor Scope (Осциллограф)"
+                };
+                if (ImGui::Combo("Тема UI", &themeIdx, themeNames, 3)) {
+                    applyStudioTheme(themeIdx);
+                }
+
+                ImGui::Separator();
+                ImGui::TextDisabled("Параметры водопада и созвездия");
+                ImGui::Combo("Палитра WF", &wfColormapIdx, colormapNames, 6);
+                sliderFloatDoubleClick("Гамма WF", &wfGamma, 0.20f, 2.50f, "%.2f");
+                sliderFloatDoubleClick("Порог WF", &wfScaleMax, 200.0f, 2200.0f, "%.0f");
+                ImGui::Checkbox("Созвездие: все отсчёты", &polarShowAll);
+                ImGui::Checkbox("Созвездие: стробы CDR", &polarShowSymbols);
+                ImGui::EndTabItem();
+            }
+
+            ImGui::EndTabBar();
+        }
+        ImGui::EndChild();
+
+        
+        // Нижняя строка состояния (Footer Bar)
+        
+        ImGui::BeginChild("FooterBar", ImVec2(0, 24), true, ImGuiWindowFlags_NoScrollbar);
+        ImGui::TextDisabled(
+            "RX OK: %llu | RX Err: %llu | TX OK: %llu | TX Fail: %llu | HW calls: %llu | RX flush: %llu | Окно: %d | SPS: %d | FPS: %.0f",
+            static_cast<unsigned long long>(g_radio.rxOkCount.load()),
+            static_cast<unsigned long long>(g_radio.rxErrCount.load()),
+            static_cast<unsigned long long>(g_radio.txOkCount.load()),
+            static_cast<unsigned long long>(g_radio.txFailCount.load()),
+            static_cast<unsigned long long>(g_radio.hwApplyCount.load()),
+            static_cast<unsigned long long>(g_radio.rxFlushCount.load()),
+            VIEW_SAMPLES, SAMPLES_PER_BIT, io.Framerate);
+        ImGui::EndChild();
+
         ImGui::End();
 
-        // Рендеринг кадра
         ImGui::Render();
         glViewport(0, 0, static_cast<int>(io.DisplaySize.x), static_cast<int>(io.DisplaySize.y));
-        glClearColor(0.08f, 0.09f, 0.12f, 1.0f);
+        if (themeIdx == 1) {
+            glClearColor(0.945f, 0.955f, 0.970f, 1.0f);
+        } else if (themeIdx == 2) {
+            glClearColor(0.035f, 0.055f, 0.045f, 1.0f);
+        } else {
+            glClearColor(0.062f, 0.058f, 0.090f, 1.0f);
+        }
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         SDL_GL_SwapWindow(window);
