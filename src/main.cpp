@@ -68,6 +68,20 @@ IQ sampleAt(const std::vector<IQ>& data, float index) {
     if (a + 1 >= data.size()) return data.back();
     const float fraction = index - static_cast<float>(a);
     return data[a] * (1.0f - fraction) + data[a + 1] * fraction;
+// Кусочно-параболический интерполятор Фарроу (4 точки, alpha = 0.5) для дробного строба.
+IQ interpolateFarrow(const std::vector<IQ>& data, float index) {
+    const int n = static_cast<int>(std::floor(index));
+    const float mu = index - static_cast<float>(n);
+    const int last = static_cast<int>(data.size()) - 1;
+
+    const int im1 = std::clamp(n - 1, 0, last);
+    const int i0  = std::clamp(n,     0, last);
+    const int ip1 = std::clamp(n + 1, 0, last);
+    const int ip2 = std::clamp(n + 2, 0, last);
+
+    const IQ v2 = 0.5f * (data[ip2] - data[ip1] - data[i0] + data[im1]);
+    const IQ v1 = 0.5f * (-data[ip2] + 3.0f * data[ip1] - data[i0] - data[im1]);
+    return (v2 * mu + v1) * mu + data[i0];
 }
 
 struct TimingState {
@@ -75,6 +89,7 @@ struct TimingState {
     float phase = 0;
     float averageError = 0;
     size_t tracked = 0;
+    bool locked = false;
 };
 
 TimingState recoverTiming(const std::vector<IQ>& samples) {
@@ -95,6 +110,8 @@ TimingState recoverTiming(const std::vector<IQ>& samples) {
     float maximum = 0;
     for (const IQ& z : samples) maximum = std::max(maximum, std::abs(z));
     const float gate = std::max(15.0f, maximum * 0.20f);
+    if (maximum < 15.0f) return result;
+    const float powerGate = (maximum * 0.25f) * (maximum * 0.25f);
     float phase = static_cast<float>(offset + SAMPLES_PER_BIT);
     float correction = 0;
     double accumulated = 0;
@@ -102,6 +119,14 @@ TimingState recoverTiming(const std::vector<IQ>& samples) {
         const IQ now = sampleAt(samples, phase);
         const IQ before = sampleAt(samples, phase - SAMPLES_PER_BIT);
         const IQ halfway = sampleAt(samples, phase - SAMPLES_PER_BIT / 2.0f);
+    float integrator = 0.0f;
+    constexpr float Kp = 0.40f;
+    constexpr float Ki = 0.02f;
+    double accumulated = 0.0;
+    while (phase + 3.0f < static_cast<float>(samples.size())) {
+        const IQ now = interpolateFarrow(samples, phase);
+        const IQ halfway = interpolateFarrow(samples, phase - 0.5f * SAMPLES_PER_BIT);
+        const IQ before = interpolateFarrow(samples, phase - static_cast<float>(SAMPLES_PER_BIT));
         result.decisions.push_back(now);
 
         float step = 0;
@@ -111,13 +136,26 @@ TimingState recoverTiming(const std::vector<IQ>& samples) {
                                            -1.0f, 1.0f);
             correction = std::clamp(correction + 0.015f * error, -0.35f, 0.35f);
             step = 0.25f * error + correction;
+        float delta = 0.0f;
+        const float avgPower = 0.5f * (std::norm(now) + std::norm(before));
+        if (avgPower > powerGate) {
+            const float tedRaw = std::real(std::conj(now - before) * halfway);
+            const float error = std::clamp(tedRaw / (avgPower + 1e-6f), -1.0f, 1.0f);
+            integrator = std::clamp(integrator + Ki * error, -0.5f, 0.5f);
+            delta = Kp * error + integrator;
             accumulated += std::abs(error);
             ++result.tracked;
         }
         phase += std::clamp(SAMPLES_PER_BIT - step, 9.0f, 11.0f);
+        phase += std::clamp(static_cast<float>(SAMPLES_PER_BIT) - delta, 8.5f, 11.5f);
     }
     result.phase = std::fmod(phase, static_cast<float>(SAMPLES_PER_BIT));
     result.averageError = result.tracked ? accumulated / result.tracked : 0;
+    float rem = std::fmod(phase, static_cast<float>(SAMPLES_PER_BIT));
+    if (rem < 0.0f) rem += static_cast<float>(SAMPLES_PER_BIT);
+    result.phase = rem;
+    result.averageError = result.tracked ? static_cast<float>(accumulated / result.tracked) : 0.0f;
+    result.locked = (result.tracked > 15 && result.averageError < 0.18f);
     return result;
 }
 
@@ -236,6 +274,7 @@ int main(int argc, char** argv) {
     if (mode != "carrier") {
         const TimingState sync = recoverTiming(averageSymbols(iq));
         std::cout << ", символов: " << sync.decisions.size()
+                  << ", захват CDR: " << (sync.locked ? "ДА" : "НЕТ")
                   << ", фаза: " << sync.phase
                   << ", средняя ошибка: " << sync.averageError
                   << ", активных решений: " << sync.tracked;
