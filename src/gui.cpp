@@ -1,3 +1,4 @@
+#include "freq_sync.h"
 #include <SoapySDR/Device.h>
 #include <SoapySDR/Formats.h>
 #include <SDL2/SDL.h>
@@ -138,7 +139,33 @@ std::vector<int16_t> buildModFrame(const std::string& text, size_t mtu,
     };
 
     size_t sampleIdx = HEADER_SAMPLES;
-    for (size_t sIdx = 0; sIdx < symCount; ++sIdx) {
+
+    // Периодическая преамбула: две одинаковые половины по 16 символов (Nt = 160 отсчётов)
+    for (int half = 0; half < 2; ++half) {
+        for (int p = 0; p < sdr::PREAMBLE_HALF_SYMS; ++p) {
+            const int16_t pVal = static_cast<int16_t>(sdr::PREAMBLE_HALF_BITS[p] * scaled);
+            if (usePulseShaping) {
+                for (int k = 0; k < SAMPLES_PER_BIT && sampleIdx < mtu / 2; ++k, ++sampleIdx) {
+                    out[2 * sampleIdx] = pVal;
+                    out[2 * sampleIdx + 1] = 0;
+                }
+            } else {
+                if (sampleIdx < mtu / 2) {
+                    out[2 * sampleIdx] = pVal;
+                    out[2 * sampleIdx + 1] = 0;
+                    ++sampleIdx;
+                }
+                for (int k = 1; k < SAMPLES_PER_BIT && sampleIdx < mtu / 2; ++k, ++sampleIdx) {
+                    out[2 * sampleIdx] = 0;
+                    out[2 * sampleIdx + 1] = 0;
+                }
+            }
+        }
+    }
+
+    const size_t remSyms = (mtu / 2 > sampleIdx) ? (mtu / 2 - sampleIdx) / SAMPLES_PER_BIT : 0;
+    const size_t dataSyms = std::min(symCount, remSyms);
+    for (size_t sIdx = 0; sIdx < dataSyms; ++sIdx) {
         int16_t iVal = 0;
         int16_t qVal = 0;
         if (modulation == 0) {
@@ -928,6 +955,10 @@ int main(int argc, char** argv) {
     SourceMode sourceMode = SourceMode::LiveSdr;
 
     bool paused = false;
+    bool cfoSyncEnabled = true;
+    bool alignBpskAxis = true;
+    int preambleL = 1; // Параметр L из задания (1 или 2 символа)
+    float testCfoHz = 0.0f;
     bool rxMatchedFilter = true;
     bool autoGardner = true;
     bool polarShowAll = true;
@@ -946,6 +977,10 @@ int main(int argc, char** argv) {
 
     std::vector<float> viewI(VIEW_SAMPLES, 0.0f);
     std::vector<float> viewQ(VIEW_SAMPLES, 0.0f);
+    std::vector<float> cfoInI(VIEW_SAMPLES, 0.0f);
+    std::vector<float> cfoInQ(VIEW_SAMPLES, 0.0f);
+    std::vector<float> cfoOutI(VIEW_SAMPLES, 0.0f);
+    std::vector<float> cfoOutQ(VIEW_SAMPLES, 0.0f);
     std::vector<float> procI(VIEW_SAMPLES, 0.0f);
     std::vector<float> procQ(VIEW_SAMPLES, 0.0f);
     std::vector<float> magBuf(VIEW_SAMPLES, 0.0f);
@@ -953,6 +988,8 @@ int main(int argc, char** argv) {
     std::vector<float> symQ;
     std::vector<float> wfData(WF_ROWS * WF_COLS, 0.0f);
 
+    sdr::PreambleFreqSync freqSync(sdr::PREAMBLE_NT_DEFAULT, 1920, SAMPLE_RATE, 10);
+    sdr::FreqSyncStats freqStats;
     float cdrIntegrator = 0.0f;
     float cdrPhaseOffset = 0.0f;
     CdrTelemetry cdrTel;
@@ -1010,11 +1047,31 @@ int main(int argc, char** argv) {
             std::copy(fileQ.begin() + off, fileQ.begin() + off + VIEW_SAMPLES, viewQ.begin());
         }
 
-        if (rxMatchedFilter) {
-            applyMatchedFilter(viewI, viewQ, procI, procQ, SAMPLES_PER_BIT);
+        // Искусственный тестовый сдвиг частоты (если задан ползунком)
+        if (std::fabs(testCfoHz) > 0.5f) {
+            const double step = 2.0 * 3.14159265358979323846 * static_cast<double>(testCfoHz) / SAMPLE_RATE;
+            for (int i = 0; i < VIEW_SAMPLES; ++i) {
+                const double ang = step * static_cast<double>(i);
+                const float c = static_cast<float>(std::cos(ang));
+                const float s = static_cast<float>(std::sin(ang));
+                cfoInI[i] = viewI[i] * c - viewQ[i] * s;
+                cfoInQ[i] = viewI[i] * s + viewQ[i] * c;
+            }
         } else {
-            procI = viewI;
-            procQ = viewQ;
+            cfoInI = viewI;
+            cfoInQ = viewQ;
+        }
+
+        // Частотная синхронизация по периодической преамбуле (до согласованного фильтра!)
+        freqSync.processBlock(cfoInI, cfoInQ, cfoOutI, cfoOutQ,
+                              cfoSyncEnabled, alignBpskAxis && (g_radio.modulation.load() == 0));
+        freqStats = freqSync.stats();
+
+        if (rxMatchedFilter) {
+            applyMatchedFilter(cfoOutI, cfoOutQ, procI, procQ, SAMPLES_PER_BIT);
+        } else {
+            procI = cfoOutI;
+            procQ = cfoOutQ;
         }
 
         float peakMag = 0.0f;
@@ -1060,7 +1117,7 @@ int main(int argc, char** argv) {
 
         
         // Верхняя приборная лента (Command Ribbon) + 4 KPI-карточки
-        
+        {
             ImVec4 statusCol(0.65f, 0.52f, 0.98f, 1.0f);
             std::string statusText;
             if (sourceMode == SourceMode::LiveSdr) {
@@ -1159,7 +1216,9 @@ int main(int argc, char** argv) {
             std::snprintf(buf1, sizeof(buf1), "%.3f / %.3f МГц",
                           g_radio.rxFreqHz.load() / 1e6, g_radio.txFreqHz.load() / 1e6);
             std::snprintf(buf2, sizeof(buf2), "%.0f  (%.1f дБFS)", peakMag, powerDbfs);
-            std::snprintf(buf3, sizeof(buf3), "%+.1f Гц", cdrTel.estimatedCfoHz);
+            std::snprintf(buf3, sizeof(buf3), "%+.1f Гц (%s)",
+                          freqStats.locked ? freqStats.cfoHz : static_cast<double>(cdrTel.estimatedCfoHz),
+                          freqStats.locked ? (cfoSyncEnabled ? "КОМП." : "ЗАХВ.") : "ПОИСК");
             std::snprintf(buf4, sizeof(buf4), "%s  (TED %.3f)",
                           cdrTel.locked ? "ЗАХВАТ" : "ПОИСК", cdrTel.meanTedError);
 
@@ -1239,8 +1298,16 @@ int main(int argc, char** argv) {
                 ImGui::Text("Вызовов железа (HW): %llu", static_cast<unsigned long long>(g_radio.hwApplyCount.load()));
                 ImGui::Text("Сбросов RX (8 буф.): %llu", static_cast<unsigned long long>(g_radio.rxFlushCount.load()));
                 ImGui::Text("Пик |z| / Мощность:  %.1f / %.1f дБFS", peakMag, powerDbfs);
-                ImGui::Text("Оценка CFO:          %+.1f Гц (%.3f кГц)", cdrTel.estimatedCfoHz, cdrTel.estimatedCfoHz / 1000.0f);
+                ImGui::Text("Оценка CFO (симв.):  %+.1f Гц (%.3f кГц)", cdrTel.estimatedCfoHz, cdrTel.estimatedCfoHz / 1000.0f);
                 ImGui::Columns(1);
+
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.65f, 0.52f, 0.98f, 1.0f), "Частотная синхронизация по преамбуле (Nt = 160)");
+                ImGui::Separator();
+                ImGui::Text("Статус: %s | L=%d симв. | Сдвиг: %+.2f Гц (eps = %+.6f) | Качество: %.3f | Преамбул: %llu",
+                            freqStats.locked ? "ЗАХВАТ" : "ПОИСК",
+                            preambleL, freqStats.cfoHz, freqStats.eps, freqStats.lastQuality,
+                            static_cast<unsigned long long>(freqStats.preamblesFound));
 
                 ImGui::Spacing();
                 ImGui::TextColored(ImVec4(0.65f, 0.52f, 0.98f, 1.0f), "Символьная синхронизация (Gardner CDR)");
@@ -1251,6 +1318,8 @@ int main(int argc, char** argv) {
 
                 ImGui::Spacing();
                 if (ImGui::Button("Сбросить счётчики")) g_radio.resetStats();
+                ImGui::SameLine();
+                if (ImGui::Button("Сбросить CFO")) freqSync.reset();
                 ImGui::SameLine();
                 if (ImGui::Button("Очистить журнал")) {
                     std::lock_guard<std::mutex> lock(g_logMutex);
@@ -1365,6 +1434,21 @@ int main(int argc, char** argv) {
             }
 
             if (ImGui::BeginTabItem("ЦОС / Файл")) {
+                ImGui::Checkbox("Частотная синхронизация (CFO)", &cfoSyncEnabled);
+                ImGui::Checkbox("Выравнивание фазы BPSK на ось I", &alignBpskAxis);
+                const char* lItems[] = {"L = 0 симв.", "L = 1 симв. (по заданию)", "L = 2 симв. (по заданию)"};
+                if (ImGui::Combo("Параметр L", &preambleL, lItems, 3)) {
+                    freqSync.setSkip(preambleL * SAMPLES_PER_BIT);
+                }
+                sliderFloatDoubleClick("Тест CFO (Гц)", &testCfoHz, -2500.0f, 2500.0f, "%+.0f Гц");
+                ImGui::TextColored(
+                    freqStats.locked ? ImVec4(0.18f, 0.88f, 0.66f, 1.0f) : ImVec4(0.96f, 0.68f, 0.16f, 1.0f),
+                    "CFO: %s | %+.1f Гц | Кач: %.2f | Преамб: %llu",
+                    freqStats.locked ? "ЗАХВАТ" : "ПОИСК",
+                    freqStats.cfoHz, freqStats.lastQuality,
+                    static_cast<unsigned long long>(freqStats.preamblesFound));
+
+                ImGui::Separator();
                 bool txConv = g_radio.txPulseShaping.load();
                 if (ImGui::Checkbox("Свёртка TX (импульсный фильтр)", &txConv)) {
                     g_radio.txPulseShaping.store(txConv);

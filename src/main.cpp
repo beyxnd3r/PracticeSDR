@@ -1,3 +1,4 @@
+#include "freq_sync.h"
 #include <SoapySDR/Device.h>
 #include <SoapySDR/Formats.h>
 #include <algorithm>
@@ -23,13 +24,30 @@ std::vector<int16_t> makeFrame(const std::string& text, size_t mtu) {
     std::vector<int16_t> out(mtu * 2, 0);
     if (mtu <= HEADER) return out;
     out[0] = out[1] = out[10] = out[11] = -1;
-    const size_t bits = std::min(text.size() * 8, (mtu - HEADER) / SAMPLES_PER_BIT);
+
+    // Периодическая преамбула: две одинаковые половины по 16 символов (Nt = 160 отсчётов)
+    size_t symOffset = 0;
+    for (int half = 0; half < 2; ++half) {
+        for (int p = 0; p < sdr::PREAMBLE_HALF_SYMS; ++p) {
+            const size_t base = HEADER + symOffset * SAMPLES_PER_BIT;
+            if (base + SAMPLES_PER_BIT > mtu) break;
+            const int16_t level = static_cast<int16_t>(sdr::PREAMBLE_HALF_BITS[p] * 24000);
+            for (int j = 0; j < SAMPLES_PER_BIT; ++j)
+                out[2 * (base + j)] = level;
+            ++symOffset;
+        }
+    }
+
+    const size_t maxDataBits = (mtu > HEADER + symOffset * SAMPLES_PER_BIT)
+        ? (mtu - HEADER - symOffset * SAMPLES_PER_BIT) / SAMPLES_PER_BIT
+        : 0;
+    const size_t bits = std::min(text.size() * 8, maxDataBits);
     for (size_t k = 0; k < bits; ++k) {
         const unsigned char byte = static_cast<unsigned char>(text[k / 8]);
         const bool one = (byte >> (7 - k % 8)) & 1;
         const int16_t level = one ? -24000 : 24000; // 1500 << 4
         for (int j = 0; j < SAMPLES_PER_BIT; ++j)
-            out[2 * (HEADER + k * SAMPLES_PER_BIT + j)] = level;
+            out[2 * (HEADER + (symOffset + k) * SAMPLES_PER_BIT + j)] = level;
     }
     return out;
 }
@@ -257,8 +275,25 @@ int main(int argc, char** argv) {
     savePcm(iq, outputPath.c_str());
     std::cout << "Отсчётов: " << iq.size() / 2 << ", файл: " << outputPath;
     if (mode != "carrier") {
-        const TimingState sync = recoverTiming(averageSymbols(iq));
-        std::cout << ", символов: " << sync.decisions.size()
+        sdr::PreambleFreqSync freqSync(sdr::PREAMBLE_NT_DEFAULT, 1920, RATE, 1 * SAMPLES_PER_BIT);
+        sdr::PreambleFreqSync freqSyncL2(sdr::PREAMBLE_NT_DEFAULT, 1920, RATE, 2 * SAMPLES_PER_BIT);
+        std::vector<int16_t> corrected(iq.size(), 0);
+        const size_t n = iq.size() / 2;
+        for (size_t i = 0; i < n; ++i) {
+            const sdr::PreambleFreqSync::ComplexD z(iq[2 * i], iq[2 * i + 1]);
+            freqSync.feed(z);
+            freqSyncL2.feed(z);
+            const auto y = freqSync.locked() ? freqSync.correct(z) : z;
+            corrected[2 * i] = static_cast<int16_t>(std::clamp(std::round(y.real()), -32767.0, 32767.0));
+            corrected[2 * i + 1] = static_cast<int16_t>(std::clamp(std::round(y.imag()), -32767.0, 32767.0));
+        }
+        const sdr::FreqSyncStats fstats = freqSync.stats();
+        const sdr::FreqSyncStats fstatsL2 = freqSyncL2.stats();
+        const TimingState sync = recoverTiming(averageSymbols(corrected));
+        std::cout << ", CFO(L=1): " << fstats.cfoHz << " Гц"
+                  << ", CFO(L=2): " << fstatsL2.cfoHz << " Гц"
+                  << " (кач=" << fstats.lastQuality << ", преамб=" << fstats.preamblesFound << ")"
+                  << ", символов: " << sync.decisions.size()
                   << ", захват CDR: " << (sync.locked ? "ДА" : "НЕТ")
                   << ", фаза: " << sync.phase
                   << ", средняя ошибка: " << sync.averageError
